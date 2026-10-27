@@ -283,3 +283,16 @@ upstream trunk `997acb171b` (2026-11-24).
   checkout in `tools/run_blockcachevfs_cbs_tests`. They are regressions and
   fixtures, separate from production changes. With both patch series applied,
   each Google JSON and S3 run reports zero errors from 178 tests.
+
+## Browser cloud transport
+
+`0027-browser-http-xhr.patch` sends Emscripten cloud requests through
+synchronous XMLHttpRequest in the dedicated browser worker. It keeps CBS
+request callbacks, response limits, conditional object writes, and one replay
+of the same request after a bearer-authenticated 401/403. A retryable failure
+gets at most one immediate retry because synchronous worker XHR cannot yield
+to a timer. Browser requests use only explicit authorization headers and
+reject same-origin requests by default. The R2 grant patch later in this series
+adds S3 direct writes for browser VFS sessions. Browser block-name MD5 and
+session SHA-256 use RustCrypto wrappers; native CBS continues using libcurl and
+OpenSSL.
