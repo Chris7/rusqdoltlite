@@ -216,6 +216,14 @@ a later clean GET fetches and reads the verified block. The expected-size
 signal applies only to immutable-block fetches. Conditional 304 responses and
 variable-size metadata keep native behavior.
 
+`0020-local-writes-only.patch` adds an opt-in VFS mode that leaves ordinary
+SQLite writes in the bounded local dirty-block cache and disables automatic
+staging, including the separate session staging path. When cache pressure
+cannot be relieved by evicting clean blocks, SQLite receives `SQLITE_FULL`
+without an upload attempt. Explicit CBS cloud-write and publication APIs fail
+before dispatch; reads continue fetching missing blocks on demand. The native
+default remains the existing staging behavior.
+
 `0021-local-logical-file-size.patch` keeps the in-memory exact EOF current
 after successful ordinary local copy-on-write writes and truncates. The
 published manifest remains unchanged until the normal upload path runs.
