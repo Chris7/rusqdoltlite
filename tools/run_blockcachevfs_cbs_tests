@@ -94,6 +94,8 @@ git -C "$tmp/src" apply \
   "$repo_root/libdoltlite-sys/patches/blockcachevfs/0019-google-json-crc-retry.patch" \
   "$repo_root/libdoltlite-sys/patches/blockcachevfs/0021-local-logical-file-size.patch" \
   "$repo_root/libdoltlite-sys/patches/blockcachevfs/0026-read-through-full-dirty-cache.patch" \
+  "$repo_root/libdoltlite-sys/patches/blockcachevfs/0027-browser-http-xhr.patch" \
+  "$repo_root/libdoltlite-sys/patches/blockcachevfs/0028-local-writes-only.patch" \
   "$repo_root/libdoltlite-sys/patches/blockcachevfs-tests/0014-streaming-and-serverless-tests.patch" \
   "$repo_root/libdoltlite-sys/patches/blockcachevfs-tests/0015-wal-mode-fixtures.patch" \
   "$repo_root/libdoltlite-sys/patches/blockcachevfs-tests/0016-local-cow-logical-file-size.patch"
