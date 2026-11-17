@@ -1,0 +1,12 @@
+diff --git a/blockcachevfs.c b/blockcachevfs.c
+--- a/blockcachevfs.c
++++ b/blockcachevfs.c
+@@ -6730,7 +6730,7 @@ static void bcvLocalClientCount(
+   int nClient = 0;
+   int nPrefetch = 0;
+   int nReader = 0;
+-  pFs = (sqlite3_bcvfs*)&((u8*)pCommon)[-offsetof(sqlite3_bcvfs, c)];
++  pFs = (sqlite3_bcvfs*)((u8*)pCommon - offsetof(sqlite3_bcvfs, c));
+ 
+   assert( pCommon->bDaemon==0 );
+ 
