@@ -395,6 +395,9 @@ mod build_bundled {
         // curl headers use static declarations on Windows as well.
         let browser_target =
             env::var("CARGO_CFG_TARGET_OS").is_ok_and(|target_os| target_os == "emscripten");
+        if env::var_os("CARGO_CFG_DEBUG_ASSERTIONS").is_some() {
+            cfg.define("BCV_DEBUG_LOOPBACK_HTTP", None);
+        }
         if browser_target && env::var_os("CARGO_FEATURE_BROWSER_CLOUD_TESTS").is_some() {
             cfg.define("BCV_BROWSER_CLOUD_TESTS", None);
         }

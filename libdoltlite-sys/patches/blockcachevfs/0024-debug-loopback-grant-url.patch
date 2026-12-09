@@ -1,0 +1,103 @@
+--- a/bcvmodule.c
++++ b/bcvmodule.c
+@@ -2965,19 +2965,96 @@
+   return SQLITE_ERROR;
+ }
+ 
++#ifdef BCV_DEBUG_LOOPBACK_HTTP
++static int bcvS3GrantPortValid(const char *zPort, int nPort){
++  unsigned int nValue = 0;
++  int i;
++  if( nPort<=0 ) return 0;
++  for(i=0; i<nPort; i++){
++    if( zPort[i]<'0' || zPort[i]>'9' ) return 0;
++    nValue = nValue*10 + (unsigned int)(zPort[i]-'0');
++    if( nValue>65535 ) return 0;
++  }
++  return nValue>0;
++}
++
++static int bcvS3GrantLoopbackAuthority(const char *zAuthority, int nAuthority){
++  const char *zColon = 0;
++  int nHost = nAuthority;
++  int i;
++  int iOctet;
++  if( nAuthority<=0 || memchr(zAuthority, '@', (size_t)nAuthority) ) return 0;
++  if( zAuthority[0]=='[' ){
++    const char *zClose = memchr(zAuthority, ']', (size_t)nAuthority);
++    if( zClose==0 || zClose-zAuthority!=4
++     || 0!=memcmp(zAuthority+1, "::1", 3)
++    ) return 0;
++    nHost = (int)(zClose-zAuthority)+1;
++    if( nAuthority>nHost ){
++      if( zAuthority[nHost]!=':'
++       || !bcvS3GrantPortValid(zAuthority+nHost+1,nAuthority-nHost-1)
++      ) return 0;
++    }
++    return 1;
++  }
++  for(i=0; i<nAuthority; i++){
++    if( zAuthority[i]==':' ){
++      if( zColon ) return 0;
++      zColon = zAuthority+i;
++    }
++  }
++  if( zColon ){
++    nHost = (int)(zColon-zAuthority);
++    if( !bcvS3GrantPortValid(zColon+1,nAuthority-nHost-1) ) return 0;
++  }
++  if( nHost==9 && sqlite3_strnicmp(zAuthority,"localhost",9)==0 ) return 1;
++  i = 0;
++  for(iOctet=0; iOctet<4; iOctet++){
++    int nDigits = 0;
++    int nValue = 0;
++    while( i<nHost && zAuthority[i]>='0' && zAuthority[i]<='9' ){
++      if( nDigits==0 && zAuthority[i]=='0'
++       && i+1<nHost && zAuthority[i+1]>='0' && zAuthority[i+1]<='9'
++      ) return 0;
++      nValue = nValue*10 + zAuthority[i]-'0';
++      if( ++nDigits>3 || nValue>255 ) return 0;
++      i++;
++    }
++    if( nDigits==0 || (iOctet==0 && nValue!=127) ) return 0;
++    if( iOctet<3 ){
++      if( i>=nHost || zAuthority[i]!='.' ) return 0;
++      i++;
++    }
++  }
++  return i==nHost;
++}
++#endif
++
+ static int bcvS3GrantObjectUrl(BcvS3 *p, const char *zUrl, const char *zPath){
+   const char *zAuthority;
+   const char *zPathStart;
+   const char *zQuery;
+   const char *zEnd;
++  int bLoopbackHttp = 0;
+   int nPath;
+-  if( zUrl==0 || strncmp(zUrl, "https://", 8)!=0 || strchr(zUrl, '#')
+-   || !bcvS3ValidText(zUrl, 1)
+-  ) return 0;
+-  zAuthority = zUrl+8;
++  if( zUrl==0 || strchr(zUrl, '#') || !bcvS3ValidText(zUrl, 1) ) return 0;
++  if( strncmp(zUrl, "https://", 8)==0 ){
++    zAuthority = zUrl+8;
++  }else{
++#ifdef BCV_DEBUG_LOOPBACK_HTTP
++    if( strncmp(zUrl, "http://", 7)!=0 ) return 0;
++    zAuthority = zUrl+7;
++    bLoopbackHttp = 1;
++#else
++    return 0;
++#endif
++  }
+   zPathStart = strchr(zAuthority, '/');
+   if( zPathStart==0 ) return 0;
+   if( memchr(zAuthority, '@', (size_t)(zPathStart-zAuthority)) ) return 0;
++  if( bLoopbackHttp
++   && !bcvS3GrantLoopbackAuthority(zAuthority,(int)(zPathStart-zAuthority))
++  ) return 0;
+   zQuery = strchr(zPathStart, '?');
+   if( zQuery==0 || zQuery[1]=='\0' ) return 0;
+   zEnd = zQuery;
