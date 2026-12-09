@@ -335,3 +335,9 @@ expose those two response headers.
 Debug builds also allow the write-grant callback and returned upload URL to use
 HTTP only for localhost and loopback IPs, so local test servers can exercise
 the direct-write path. Release builds require HTTPS.
+
+`0032-browser-write-grant-same-origin.patch` permits only the explicitly marked
+per-object grant POST to use the browser page's origin. All other same-origin
+requests stay blocked. Because browsers can attach same-origin cookies even
+when XHR credentials are disabled, the grant endpoint must authenticate from
+the signed capability and ignore ambient cookies.

@@ -1,0 +1,144 @@
+diff --git a/bcvmodule.c b/bcvmodule.c
+index 93b5d06..fbea585 100644
+--- a/bcvmodule.c
++++ b/bcvmodule.c
+@@ -3155,6 +3155,7 @@ static int bcvS3ScheduleGrantPost(
+   );
+   if( pReq==0 ) return SQLITE_NOMEM;
+   sqlite3_bcv_request_set_method(pReq, SQLITE_BCV_METHOD_POST);
++  sqlite3_bcv_request_allow_same_origin_grant(pReq);
+   sqlite3_bcv_request_set_uri(pReq, zGrantUrl);
+   sqlite3_bcv_request_set_log(pReq, "S3 per-object write-grant POST");
+   sqlite3_bcv_request_set_header(pReq, "Content-Type: application/json");
+diff --git a/bcvmodule.h b/bcvmodule.h
+index 2746890..3f89308 100644
+--- a/bcvmodule.h
++++ b/bcvmodule.h
+@@ -107,6 +107,9 @@ sqlite3_bcv_request *sqlite3_bcv_job_request(sqlite3_bcv_job*, void*,
+ */
+ void sqlite3_bcv_request_set_method(sqlite3_bcv_request*, int eMethod);
+ 
++/* Permit the same-origin browser exception for an S3 write-grant POST only. */
++void sqlite3_bcv_request_allow_same_origin_grant(sqlite3_bcv_request*);
++
+ /*
+ ** Values that may be passed to sqlite3_bcv_request_set_method():
+ */
+diff --git a/bcvutil.c b/bcvutil.c
+index 6bab93b..3d49fae 100644
+--- a/bcvutil.c
++++ b/bcvutil.c
+@@ -233,6 +233,7 @@ struct sqlite3_bcv_request {
+   int nRetry;                     /* # of times request has already failed */
+   int bBearerAuth;                /* Request uses refreshable Bearer auth */
+   int bCustomAuthRefresh;         /* Request uses module-specific auth refresh */
++  int bAllowSameOriginGrant;      /* Request is the signed grant POST */
+   int bSkipAuthRefresh;           /* Unauthorized callback just returned a token */
+   int nAuthRetry;                 /* Number of 401/403 retries */
+   void *pAuthRefreshApp;
+@@ -5303,6 +5304,11 @@ void sqlite3_bcv_request_set_method(sqlite3_bcv_request *pReq, int eMethod){
+     pReq->eMethod = eMethod;
+   }
+ }
++void sqlite3_bcv_request_allow_same_origin_grant(sqlite3_bcv_request *pReq){
++  if( pReq && pReq->eMethod==SQLITE_BCV_METHOD_POST ){
++    pReq->bAllowSameOriginGrant = 1;
++  }
++}
+ void sqlite3_bcv_request_set_uri(sqlite3_bcv_request *pReq, const char *zUri){
+   if( pReq ){
+     sqlite3_free(pReq->zUri);
+@@ -6128,23 +6134,30 @@ static size_t bcvSeekFunction(void *pCtx, curl_off_t offset, int origin){
+ 
+ #ifdef __EMSCRIPTEN__
+ /*
+-** The browser's worker performs the same Google storage HTTP request that
+-** native CBS sends through libcurl. It carries only the explicit CAB bearer,
+-** never browser cookies, and keeps request bytes and conditional headers
+-** inside the existing CBS callback and retry path.
++** The browser worker sends cloud requests through synchronous XHR. The
++** dispatcher rejects same-origin requests except for an explicitly marked
++** per-object write-grant POST. Browsers may attach same-origin cookies even
++** with withCredentials=false, so that endpoint must authenticate from its
++** signed capability and ignore ambient cookies.
+ */
+ EM_JS(int, bcv_http_request_js,
+       (const char *method, const char *url, const char **headers, int count,
+-       const u8 *body, size_t body_length, uint32_t *status,
++       int allow_same_origin_grant, const u8 *body, size_t body_length,
++       uint32_t *status,
+        size_t *response_length, size_t *headers_length,
+        uint32_t timeout_seconds), {
+   Module.__bcv_body = null;
+   Module.__bcv_headers = null;
+   try {
+     const request_url = UTF8ToString(url);
+-    if (new URL(request_url).origin === self.location.origin) return -1;
++    const method_name = UTF8ToString(method);
++    const request_origin = new URL(request_url).origin;
++    /* XHR cannot omit same-origin cookies, so only a capability grant POST
++    ** is allowed to use this exception. */
++    if (request_origin === self.location.origin
++        && !(allow_same_origin_grant && method_name === "POST")) return -1;
+     const xhr = new XMLHttpRequest();
+-    xhr.open(UTF8ToString(method), request_url, false);
++    xhr.open(method_name, request_url, false);
+     xhr.withCredentials = false;
+     xhr.responseType = "arraybuffer";
+     if (timeout_seconds > 0) {
+@@ -6194,11 +6207,12 @@ EM_JS(void, bcv_http_copy_headers_js, (char *destination, size_t capacity), {
+ 
+ /* Concrete C wrappers ensure Emscripten links the JavaScript imports. */
+ int bcv_http_request(const char *method, const char *url,
+-    const char **headers, int count, const u8 *body, size_t body_length,
+-    uint32_t *status, size_t *response_length, size_t *headers_length,
+-    uint32_t timeout_seconds){
+-  return bcv_http_request_js(method, url, headers, count, body, body_length,
+-      status, response_length, headers_length, timeout_seconds);
++    const char **headers, int count, int allow_same_origin_grant,
++    const u8 *body, size_t body_length, uint32_t *status,
++    size_t *response_length, size_t *headers_length, uint32_t timeout_seconds){
++  return bcv_http_request_js(method, url, headers, count,
++      allow_same_origin_grant, body, body_length, status,
++      response_length, headers_length, timeout_seconds);
+ }
+ void bcv_http_clear(void){ bcv_http_clear_js(); }
+ void bcv_http_copy_body(u8 *destination){ bcv_http_copy_body_js(destination); }
+@@ -6206,6 +6220,12 @@ void bcv_http_copy_headers(char *destination, size_t capacity){
+   bcv_http_copy_headers_js(destination, capacity);
+ }
+ 
++static int bcvBrowserSameOriginGrantAllowed(const BcvDispatchReq *request){
++  return request
++      && request->bAllowSameOriginGrant
++      && request->eMethod==SQLITE_BCV_METHOD_POST;
++}
++
+ static int bcvBrowserRequest(BcvDispatchReq *request){
+   BcvHttpHeader *header;
+   const char **headers = 0;
+@@ -6240,7 +6260,8 @@ static int bcvBrowserRequest(BcvDispatchReq *request){
+   request->code = CURLE_OK;
+   request->iHttpStatus = 0;
+   int rc = bcv_http_request(method, request->zUri, headers, count,
+-      request->aBody, (size_t)request->nBody, &status, &body_length,
++      bcvBrowserSameOriginGrantAllowed(request), request->aBody,
++      (size_t)request->nBody, &status, &body_length,
+       &headers_length,
+       request->pJob->pDispatch->nHttpTimeout > 0
+           ? (uint32_t)request->pJob->pDispatch->nHttpTimeout : 0);
+@@ -6780,6 +6801,14 @@ static int bcvBrowserTestHasHeader(BcvHttpHeader *pList, const char *zHeader){
+   return 0;
+ }
+ 
++/* Only an explicitly marked POST may reach the browser's same origin. */
++int bcv_browser_test_same_origin_grant_gate(int bPost, int bMarkGrant){
++  BcvDispatchReq req = {0};
++  req.eMethod = bPost ? SQLITE_BCV_METHOD_POST : SQLITE_BCV_METHOD_GET;
++  if( bMarkGrant ) sqlite3_bcv_request_allow_same_origin_grant(&req);
++  return bcvBrowserSameOriginGrantAllowed(&req);
++}
++
+ /* Exercise the production reply decision without invoking browser networking. */
+ int bcv_browser_test_auth_replay(
+   int firstStatus,
