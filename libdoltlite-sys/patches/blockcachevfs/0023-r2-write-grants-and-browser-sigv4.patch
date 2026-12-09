@@ -1,0 +1,986 @@
+diff --git a/bcv_browser_crypto.h b/bcv_browser_crypto.h
+index 7c71fc7..c32c95d 100644
+--- a/bcv_browser_crypto.h
++++ b/bcv_browser_crypto.h
+@@ -19,6 +19,9 @@ unsigned char *bcv_browser_sha256(const unsigned char *data, size_t length,
+                                   unsigned char *output);
+ unsigned char *bcv_browser_md5(const unsigned char *data, size_t length,
+                                unsigned char *output);
++int bcv_browser_hmac_sha256(const unsigned char *key, size_t key_length,
++                            const unsigned char *data, size_t data_length,
++                            unsigned char *output);
+ 
+ #define SHA256_Init bcv_browser_sha256_init
+ #define SHA256_Update bcv_browser_sha256_update
+diff --git a/bcv_int.h b/bcv_int.h
+index e87d37f..cab99d4 100644
+--- a/bcv_int.h
++++ b/bcv_int.h
+@@ -572,6 +572,8 @@ struct BcvContainer {
+   char *zAuthStorage;
+   char *zAuthAccount;
+   char *zAuthContainer;
++  void *pWriteGrantCtx;
++  int(*xWriteGrant)(void*, char**);
+ };
+ 
+ int bcvContainerSetAuthRefreshCallback(
+@@ -579,6 +581,7 @@ int bcvContainerSetAuthRefreshCallback(
+   int(*)(void*, const char*, const char*, const char*, int, char**),
+   const char*, const char*, const char*
+ );
++int bcvContainerSetWriteGrantCallback(BcvContainer*, void*, int(*)(void*, char**));
+ 
+ #define BCV_SESSION_GC_GUARD_WRITER 1
+ #define BCV_SESSION_GC_GUARD_SWEEP 2
+diff --git a/bcvmodule.c b/bcvmodule.c
+index 862a5e7..3902f4a 100644
+--- a/bcvmodule.c
++++ b/bcvmodule.c
+@@ -2177,8 +2177,12 @@ static void bcvGoogleDestroy(
+ ** built-in cloud modules, so every request (including list/create/delete)
+ ** is signed before it is handed to the common curl dispatcher.
+ */
+-#ifndef __EMSCRIPTEN__
+ typedef struct BcvS3 BcvS3;
++#ifdef __EMSCRIPTEN__
++static void osGmtime(const time_t *t, struct tm *r){
++  gmtime_r(t, r);
++}
++#endif
+ struct BcvS3 {
+   char *zAccessKey;
+   char *zSecretKey;
+@@ -2238,6 +2242,16 @@ static int bcvS3ValidText(const char *z, int bSlash){
+   return 1;
+ }
+ 
++static int bcvS3ValidTextRange(const char *z, int n, int bSlash){
++  int i;
++  if( z==0 || n<=0 ) return 0;
++  for(i=0; i<n; i++){
++    unsigned char c = (unsigned char)z[i];
++    if( c<0x20 || c==0x7F || (!bSlash && c=='/') ) return 0;
++  }
++  return 1;
++}
++
+ /* Reject dot path segments. A path-style endpoint or an HTTP gateway may
+ ** normalize these segments even when CURLOPT_PATH_AS_IS preserves them on
+ ** the wire, which would let a configured bucket/prefix escape its scope. */
+@@ -2318,6 +2332,7 @@ static int bcvS3Open(
+   BcvS3 *p = 0;
+   const char *zSlash;
+   const char *zNewline;
++  const char *zSecondNewline;
+   int rc = SQLITE_OK;
+   (void)pCtx;
+   *pp = 0;
+@@ -2378,12 +2393,21 @@ static int bcvS3Open(
+     return SQLITE_ERROR;
+   }
+   zNewline = strchr(zSecret, '\n');
++  zSecondNewline = zNewline ? strchr(zNewline+1, '\n') : 0;
+   if( zNewline && (zNewline==zSecret || zNewline[1]=='\0') ){
+     *pzErrmsg = sqlite3_mprintf("S3 temporary credentials require non-empty secret and session token");
+     return SQLITE_ERROR;
+   }
+-  if( zNewline && strchr(zNewline+1, '\n') ){
+-    *pzErrmsg = sqlite3_mprintf("S3 temporary credentials may contain only one newline");
++  if( zSecondNewline && zSecondNewline==zNewline+1 ){
++    *pzErrmsg = sqlite3_mprintf("S3 temporary credentials require a non-empty secret key");
++    return SQLITE_ERROR;
++  }
++  if( zNewline && !zSecondNewline && zNewline[1]=='\0' ){
++    *pzErrmsg = sqlite3_mprintf("S3 temporary credential session token may not be empty");
++    return SQLITE_ERROR;
++  }
++  if( zSecondNewline && strchr(zSecondNewline+1, '\n') ){
++    *pzErrmsg = sqlite3_mprintf("S3 temporary credential tuple has too many fields");
+     return SQLITE_ERROR;
+   }
+   for(i=0; zSecret[i]; i++){
+@@ -2398,12 +2422,28 @@ static int bcvS3Open(
+   if( p==0 ) return SQLITE_NOMEM;
+   memset(p, 0, sizeof(BcvS3));
+   p->nMaxResults = nMaxResults;
+-  p->zAccessKey = sqlite3_mprintf("%s", zUser);
+-  p->zSecretKey = zNewline
+-      ? sqlite3_mprintf("%.*s", (int)(zNewline-zSecret), zSecret)
+-      : sqlite3_mprintf("%s", zSecret);
+-  p->zSessionToken = zNewline && zNewline[1]
+-      ? sqlite3_mprintf("%s", zNewline+1) : 0;
++  if( zSecondNewline ){
++    int nAccess = (int)(zNewline-zSecret);
++    int nSecret = (int)(zSecondNewline-zNewline-1);
++    if( !bcvS3ValidTextRange(zSecret, nAccess, 0)
++     || !bcvS3ValidTextRange(zNewline+1, nSecret, 1)
++    ){
++      *pzErrmsg = sqlite3_mprintf("invalid S3 temporary credential tuple");
++      sqlite3_free(p);
++      return SQLITE_ERROR;
++    }
++    p->zAccessKey = sqlite3_mprintf("%.*s", nAccess, zSecret);
++    p->zSecretKey = sqlite3_mprintf("%.*s", nSecret, zNewline+1);
++    p->zSessionToken = zSecondNewline[1]
++        ? sqlite3_mprintf("%s", zSecondNewline+1) : 0;
++  }else{
++    p->zAccessKey = sqlite3_mprintf("%s", zUser);
++    p->zSecretKey = zNewline
++        ? sqlite3_mprintf("%.*s", (int)(zNewline-zSecret), zSecret)
++        : sqlite3_mprintf("%s", zSecret);
++    p->zSessionToken = zNewline && zNewline[1]
++        ? sqlite3_mprintf("%s", zNewline+1) : 0;
++  }
+   p->zRegion = sqlite3_mprintf("%s", zRegion);
+   p->zBucket = zSlash
+       ? sqlite3_mprintf("%.*s", (int)(zSlash-zContainer), zContainer)
+@@ -2520,12 +2560,19 @@ static char *bcvS3Path(BcvS3 *p, const char *zObject){
+ static void bcvS3Hmac(
+   const u8 *aKey, int nKey, const u8 *aData, int nData, u8 *aOut
+ ){
++#ifdef __EMSCRIPTEN__
++  int rc = bcv_browser_hmac_sha256(
++      aKey, (size_t)nKey, aData, (size_t)nData, aOut
++  );
++  assert( rc );
++#else
+   unsigned int nOut = 0;
+   HMAC(EVP_sha256(), aKey, nKey, aData, nData, aOut, &nOut);
+   assert( nOut==SHA256_DIGEST_LENGTH );
++#endif
+ }
+ 
+-static int bcvS3Sign(
++static int bcvS3SignRaw(
+   BcvS3 *p, sqlite3_bcv_job *pCtx, sqlite3_bcv_request *pReq,
+   int eMethod, const char *zPath, const char *zQuery,
+   const char *zMatchName, const char *zMatch, const char *zContentType,
+@@ -2659,6 +2706,146 @@ static int bcvS3Sign(
+   return rc;
+ }
+ 
++typedef struct BcvS3AuthCtx BcvS3AuthCtx;
++struct BcvS3AuthCtx {
++  BcvS3 *p;
++  int eMethod;
++  char *zPath;
++  char *zQuery;
++  char *zMatchName;
++  char *zMatch;
++  char *zContentType;
++  unsigned char *aBody;
++  int nBody;
++};
++
++static void bcvS3AuthCtxFree(void *pApp){
++  BcvS3AuthCtx *p = (BcvS3AuthCtx*)pApp;
++  if( p ){
++    sqlite3_free(p->zPath);
++    sqlite3_free(p->zQuery);
++    sqlite3_free(p->zMatchName);
++    sqlite3_free(p->zMatch);
++    sqlite3_free(p->zContentType);
++    sqlite3_free(p->aBody);
++    sqlite3_free(p);
++  }
++}
++
++static int bcvS3SetRefreshedCredentials(BcvS3 *p, const char *zCredentials){
++  const char *zAccessEnd = zCredentials ? strchr(zCredentials, '\n') : 0;
++  const char *zSecretEnd = zAccessEnd ? strchr(zAccessEnd+1, '\n') : 0;
++  char *zAccess = 0;
++  char *zSecret = 0;
++  char *zToken = 0;
++  if( zAccessEnd==0 || zSecretEnd==0 || zAccessEnd==zCredentials
++   || zSecretEnd==zAccessEnd+1 || strchr(zSecretEnd+1, '\n')
++  ) return SQLITE_IOERR_AUTH;
++  if( !bcvS3ValidTextRange(zCredentials, (int)(zAccessEnd-zCredentials), 0)
++   || !bcvS3ValidTextRange(zAccessEnd+1, (int)(zSecretEnd-zAccessEnd-1), 1)
++   || (zSecretEnd[1] && !bcvS3ValidText(zSecretEnd+1, 1))
++  ) return SQLITE_IOERR_AUTH;
++  zAccess = sqlite3_mprintf("%.*s", (int)(zAccessEnd-zCredentials), zCredentials);
++  zSecret = sqlite3_mprintf("%.*s", (int)(zSecretEnd-zAccessEnd-1), zAccessEnd+1);
++  zToken = zSecretEnd[1] ? sqlite3_mprintf("%s", zSecretEnd+1) : 0;
++  if( zAccess==0 || zSecret==0 || (zSecretEnd[1] && zToken==0) ){
++    sqlite3_free(zAccess);
++    sqlite3_free(zSecret);
++    sqlite3_free(zToken);
++    return SQLITE_NOMEM;
++  }
++  sqlite3_free(p->zAccessKey);
++  sqlite3_free(p->zSecretKey);
++  sqlite3_free(p->zSessionToken);
++  p->zAccessKey = zAccess;
++  p->zSecretKey = zSecret;
++  p->zSessionToken = zToken;
++  return SQLITE_OK;
++}
++
++static int bcvS3AuthRefresh(
++  sqlite3_bcv_job *pCtx,
++  sqlite3_bcv_request *pReq,
++  void *pApp,
++  int eReason
++){
++  BcvS3AuthCtx *pAuth = (BcvS3AuthCtx*)pApp;
++  char *zCredentials = 0;
++  int rc = sqlite3_bcv_job_auth_refresh(pCtx, eReason, &zCredentials);
++  if( rc==SQLITE_OK ){
++    rc = bcvS3SetRefreshedCredentials(pAuth->p, zCredentials);
++  }
++  sqlite3_free(zCredentials);
++  if( rc==SQLITE_OK ){
++    sqlite3_bcv_request_clear_headers(pReq);
++    rc = bcvS3SignRaw(
++        pAuth->p, pCtx, pReq, pAuth->eMethod, pAuth->zPath,
++        pAuth->zQuery, pAuth->zMatchName, pAuth->zMatch,
++        pAuth->zContentType, pAuth->aBody, pAuth->nBody
++    );
++  }
++  if( rc!=SQLITE_OK ) sqlite3_bcv_job_error(pCtx, rc, 0);
++  return rc;
++}
++
++static int bcvS3Sign(
++  BcvS3 *p, sqlite3_bcv_job *pCtx, sqlite3_bcv_request *pReq,
++  int eMethod, const char *zPath, const char *zQuery,
++  const char *zMatchName, const char *zMatch, const char *zContentType,
++  const unsigned char *aBody, int nBody
++){
++  BcvS3AuthCtx *pAuth = 0;
++  int rc;
++  if( nBody>0 && aBody==0 ){
++    sqlite3_bcv_job_error(pCtx, SQLITE_MISUSE, "invalid S3 request body");
++    return SQLITE_MISUSE;
++  }
++  rc = bcvS3SignRaw(
++      p, pCtx, pReq, eMethod, zPath, zQuery, zMatchName, zMatch,
++      zContentType, aBody, nBody
++  );
++  if( rc==SQLITE_OK ){
++    pAuth = sqlite3_malloc(sizeof(BcvS3AuthCtx));
++    if( pAuth==0 ){
++      sqlite3_bcv_job_error(pCtx, SQLITE_NOMEM, 0);
++      return SQLITE_NOMEM;
++    }
++    memset(pAuth, 0, sizeof(BcvS3AuthCtx));
++    pAuth->p = p;
++    pAuth->eMethod = eMethod;
++    pAuth->zPath = zPath ? sqlite3_mprintf("%s", zPath) : 0;
++    pAuth->zQuery = zQuery ? sqlite3_mprintf("%s", zQuery) : 0;
++    pAuth->zMatchName = zMatchName ? sqlite3_mprintf("%s", zMatchName) : 0;
++    pAuth->zMatch = zMatch ? sqlite3_mprintf("%s", zMatch) : 0;
++    pAuth->zContentType = zContentType ? sqlite3_mprintf("%s", zContentType) : 0;
++    pAuth->nBody = nBody;
++    if( nBody>0 ){
++      pAuth->aBody = sqlite3_malloc(nBody);
++      if( pAuth->aBody ) memcpy(pAuth->aBody, aBody, (size_t)nBody);
++    }
++    if( (zPath && pAuth->zPath==0) || (zQuery && pAuth->zQuery==0)
++     || (zMatchName && pAuth->zMatchName==0) || (zMatch && pAuth->zMatch==0)
++     || (zContentType && pAuth->zContentType==0)
++     || (nBody>0 && pAuth->aBody==0)
++    ){
++      bcvS3AuthCtxFree(pAuth);
++      sqlite3_bcv_job_error(pCtx, SQLITE_NOMEM, 0);
++      return SQLITE_NOMEM;
++    }
++    rc = sqlite3_bcv_request_set_auth_refresh_callback(
++        pReq, pAuth, bcvS3AuthRefresh, bcvS3AuthCtxFree
++    );
++    if( rc==SQLITE_NOTFOUND ){
++      bcvS3AuthCtxFree(pAuth);
++      rc = SQLITE_OK;
++    }else if( rc!=SQLITE_OK ){
++      bcvS3AuthCtxFree(pAuth);
++    }
++  }
++  if( rc!=SQLITE_OK ) sqlite3_bcv_job_error(pCtx, rc, 0);
++  return rc;
++}
++
+ static char *bcvS3Md5Tag(const void *pData, int nData){
+   char *zTag;
+   if( pData==0 || nData!=MD5_DIGEST_LENGTH ) return 0;
+@@ -2714,6 +2901,336 @@ static void bcvS3Fetch(
+   sqlite3_free(zTag);
+ }
+ 
++static char *bcvS3JsonString(const char *z){
++  static const char aHex[] = "0123456789abcdef";
++  int n = 2;
++  int i;
++  int j = 0;
++  char *zOut;
++  for(i=0; z && z[i]; i++){
++    unsigned char c = (unsigned char)z[i];
++    n += c=='"' || c=='\\' ? 2 : (c<0x20 ? 6 : 1);
++  }
++  zOut = sqlite3_malloc(n+1);
++  if( zOut==0 ) return 0;
++  zOut[j++] = '"';
++  for(i=0; z && z[i]; i++){
++    unsigned char c = (unsigned char)z[i];
++    if( c=='"' || c=='\\' ){
++      zOut[j++] = '\\';
++      zOut[j++] = (char)c;
++    }else if( c<0x20 ){
++      zOut[j++] = '\\';
++      zOut[j++] = 'u';
++      zOut[j++] = '0';
++      zOut[j++] = '0';
++      zOut[j++] = aHex[c>>4];
++      zOut[j++] = aHex[c&0x0F];
++    }else{
++      zOut[j++] = (char)c;
++    }
++  }
++  zOut[j++] = '"';
++  zOut[j] = '\0';
++  return zOut;
++}
++
++static int bcvS3JsonMemberCount(const u8 *a, int iStart, int iEnd, int *pn){
++  int i = iStart;
++  int n = 0;
++  if( i>=iEnd || a[i++]!='{' ) return SQLITE_ERROR;
++  while( i<iEnd && isspace(a[i]) ) i++;
++  if( i<iEnd && a[i]=='}' ){
++    *pn = 0;
++    return SQLITE_OK;
++  }
++  while( i<iEnd ){
++    if( bcvJsonSkipString(a, iEnd, &i)!=SQLITE_OK ) return SQLITE_ERROR;
++    while( i<iEnd && isspace(a[i]) ) i++;
++    if( i>=iEnd || a[i++]!=':' ) return SQLITE_ERROR;
++    if( bcvJsonSkipValue(a, iEnd, &i)!=SQLITE_OK ) return SQLITE_ERROR;
++    n++;
++    while( i<iEnd && isspace(a[i]) ) i++;
++    if( i<iEnd && a[i]==',' ){
++      i++;
++      while( i<iEnd && isspace(a[i]) ) i++;
++      continue;
++    }
++    if( i<iEnd && a[i]=='}' ){
++      *pn = n;
++      return SQLITE_OK;
++    }
++    return SQLITE_ERROR;
++  }
++  return SQLITE_ERROR;
++}
++
++static int bcvS3GrantObjectUrl(BcvS3 *p, const char *zUrl, const char *zPath){
++  const char *zAuthority;
++  const char *zPathStart;
++  const char *zQuery;
++  const char *zEnd;
++  int nPath;
++  if( zUrl==0 || strncmp(zUrl, "https://", 8)!=0 || strchr(zUrl, '#')
++   || !bcvS3ValidText(zUrl, 1)
++  ) return 0;
++  zAuthority = zUrl+8;
++  zPathStart = strchr(zAuthority, '/');
++  if( zPathStart==0 ) return 0;
++  if( memchr(zAuthority, '@', (size_t)(zPathStart-zAuthority)) ) return 0;
++  zQuery = strchr(zPathStart, '?');
++  if( zQuery==0 || zQuery[1]=='\0' ) return 0;
++  zEnd = zQuery;
++  nPath = (int)(zEnd-zPathStart);
++  return strlen(p->zHost)==(size_t)(zPathStart-zAuthority)
++      && sqlite3_strnicmp(zAuthority, p->zHost,
++             (int)(zPathStart-zAuthority))==0
++      && nPath==(int)strlen(zPath)
++      && 0==memcmp(zPathStart, zPath, (size_t)nPath);
++}
++
++static int bcvS3ParseGrantResponse(
++  const u8 *aBody, int nBody, const char *zConditionName,
++  const char *zCondition, BcvS3 *p, const char *zPath, char **pzUrl
++){
++  int iUrl, iUrlEnd, iHeaders, iHeadersEnd, iExpires, iExpiresEnd;
++  int nMembers = 0;
++  int iCondition, iConditionEnd;
++  int iRoot = 0;
++  int nHeaders = 0;
++  char *zUrl = 0;
++  char *zExpires = 0;
++  char *zConditionValue = 0;
++  const char *zHeaderKey;
++  int rc = SQLITE_ERROR;
++  *pzUrl = 0;
++  if( aBody==0 || nBody<=0 || bcvJsonRootObject(aBody, nBody)!=SQLITE_OK
++  ) return SQLITE_ERROR;
++  while( iRoot<nBody && isspace(aBody[iRoot]) ) iRoot++;
++  if( bcvS3JsonMemberCount(aBody, iRoot, nBody, &nMembers)!=SQLITE_OK
++   || nMembers!=3
++  ) return SQLITE_ERROR;
++  if( bcvJsonObjectMember(aBody, iRoot, nBody, "url", &iUrl, &iUrlEnd)!=SQLITE_OK
++   || bcvJsonObjectMember(aBody, iRoot, nBody, "headers", &iHeaders, &iHeadersEnd)!=SQLITE_OK
++   || bcvJsonObjectMember(aBody, iRoot, nBody, "expires_at", &iExpires, &iExpiresEnd)!=SQLITE_OK
++   || bcvS3JsonMemberCount(aBody, iHeaders, iHeadersEnd, &nHeaders)!=SQLITE_OK
++   || nHeaders!=1
++  ) goto grant_done;
++  if( bcvJsonDecodeString(aBody, iUrl, iUrlEnd, &zUrl)!=SQLITE_OK
++   || bcvJsonDecodeString(aBody, iExpires, iExpiresEnd, &zExpires)!=SQLITE_OK
++  ) goto grant_done;
++  if( zExpires[0]=='\0' ) goto grant_done;
++  zHeaderKey = sqlite3_stricmp(zConditionName, "if-match")==0
++      ? "If-Match" : "If-None-Match";
++  if( bcvJsonObjectMember(aBody, iHeaders, iHeadersEnd, zHeaderKey,
++          &iCondition, &iConditionEnd)!=SQLITE_OK
++   || bcvJsonDecodeString(aBody, iCondition, iConditionEnd,
++          &zConditionValue)!=SQLITE_OK
++   || strcmp(zConditionValue, zCondition)!=0
++   || !bcvS3GrantObjectUrl(p, zUrl, zPath)
++  ) goto grant_done;
++  *pzUrl = zUrl;
++  zUrl = 0;
++  rc = SQLITE_OK;
++grant_done:
++  sqlite3_free(zUrl);
++  sqlite3_free(zExpires);
++  sqlite3_free(zConditionValue);
++  return rc;
++}
++
++typedef struct BcvS3GrantPut BcvS3GrantPut;
++struct BcvS3GrantPut {
++  BcvS3 *p;
++  char *zPath;
++  char *zConditionName;
++  char *zCondition;
++  char *zGrantBody;
++  unsigned char *aData;
++  int nData;
++  int nGrantRetry;
++};
++
++static void bcvS3GrantPutFree(BcvS3GrantPut *p){
++  if( p ){
++    sqlite3_free(p->zPath);
++    sqlite3_free(p->zConditionName);
++    sqlite3_free(p->zCondition);
++    sqlite3_free(p->zGrantBody);
++    sqlite3_free(p->aData);
++    sqlite3_free(p);
++  }
++}
++
++static void bcvS3GrantPostCb(
++  sqlite3_bcv_job *pCtx, sqlite3_bcv_request *pReq, void *pApp
++);
++
++static int bcvS3ScheduleGrantPost(
++  sqlite3_bcv_job *pCtx, BcvS3GrantPut *pGrant, const char *zGrantUrl
++){
++  sqlite3_bcv_request *pReq;
++  if( zGrantUrl==0 ) return SQLITE_IOERR_AUTH;
++  pReq = sqlite3_bcv_job_request(
++      pCtx, pGrant, bcvS3GrantPostCb
++  );
++  if( pReq==0 ) return SQLITE_NOMEM;
++  sqlite3_bcv_request_set_method(pReq, SQLITE_BCV_METHOD_POST);
++  sqlite3_bcv_request_set_uri(pReq, zGrantUrl);
++  sqlite3_bcv_request_set_log(pReq, "S3 per-object write-grant POST");
++  sqlite3_bcv_request_set_header(pReq, "Content-Type: application/json");
++  sqlite3_bcv_request_set_body(
++      pReq, (const unsigned char*)pGrant->zGrantBody,
++      (int)strlen(pGrant->zGrantBody)
++  );
++  sqlite3_bcv_request_set_max_response(pReq, 32768, 32768);
++  return SQLITE_OK;
++}
++
++static void bcvS3GrantedPutCb(
++  sqlite3_bcv_job *pCtx, sqlite3_bcv_request *pReq, void *pApp
++){
++  BcvS3GrantPut *pGrant = (BcvS3GrantPut*)pApp;
++  const char *zStatus = 0;
++  const char *zETag;
++  int rc = sqlite3_bcv_request_status(pReq, &zStatus);
++  if( rc==SQLITE_OK ){
++    zETag = sqlite3_bcv_request_header(pReq, "ETag");
++    sqlite3_bcv_job_etag(pCtx, zETag);
++  }else{
++    sqlite3_bcv_job_error(pCtx, rc, zStatus);
++  }
++  bcvS3GrantPutFree(pGrant);
++}
++
++static void bcvS3GrantPostCb(
++  sqlite3_bcv_job *pCtx, sqlite3_bcv_request *pReq, void *pApp
++){
++  BcvS3GrantPut *pGrant = (BcvS3GrantPut*)pApp;
++  sqlite3_bcv_request *pPut;
++  const char *zStatus = 0;
++  const unsigned char *aBody;
++  int nBody;
++  char *zUrl = 0;
++  char *zHeader = 0;
++  int rc = sqlite3_bcv_request_status(pReq, &zStatus);
++  if( rc!=SQLITE_OK ){
++    if( (rc==HTTP_UNAUTHORIZED || rc==HTTP_AUTH_ERROR)
++     && pGrant->nGrantRetry==0
++    ){
++      char *zGrantUrl = 0;
++      int rcGrant = sqlite3_bcv_job_write_grant_url(pCtx, &zGrantUrl);
++      if( rcGrant==SQLITE_OK ){
++        pGrant->nGrantRetry++;
++        rcGrant = bcvS3ScheduleGrantPost(pCtx, pGrant, zGrantUrl);
++      }
++      sqlite3_free(zGrantUrl);
++      if( rcGrant==SQLITE_OK ) return;
++      if( rcGrant!=SQLITE_NOTFOUND ) rc = rcGrant;
++    }
++    sqlite3_bcv_job_error(pCtx, rc, zStatus);
++    bcvS3GrantPutFree(pGrant);
++    return;
++  }
++  aBody = sqlite3_bcv_request_body(pReq, &nBody);
++  rc = bcvS3ParseGrantResponse(
++      aBody, nBody, pGrant->zConditionName, pGrant->zCondition,
++      pGrant->p, pGrant->zPath, &zUrl
++  );
++  if( rc!=SQLITE_OK ){
++    sqlite3_bcv_job_error(pCtx, SQLITE_IOERR, "invalid S3 write-grant response");
++    bcvS3GrantPutFree(pGrant);
++    return;
++  }
++  zHeader = sqlite3_mprintf("%s: %s",
++      sqlite3_stricmp(pGrant->zConditionName, "if-match")==0
++          ? "If-Match" : "If-None-Match",
++      pGrant->zCondition
++  );
++  if( zHeader==0 ){
++    sqlite3_free(zUrl);
++    sqlite3_bcv_job_error(pCtx, SQLITE_NOMEM, 0);
++    bcvS3GrantPutFree(pGrant);
++    return;
++  }
++  pPut = sqlite3_bcv_job_request(pCtx, pGrant, bcvS3GrantedPutCb);
++  if( pPut ){
++    sqlite3_bcv_request_set_method(pPut, SQLITE_BCV_METHOD_PUT);
++    sqlite3_bcv_request_set_uri(pPut, zUrl);
++    sqlite3_bcv_request_set_log(pPut, "R2 direct conditional object PUT");
++    sqlite3_bcv_request_set_header(pPut, zHeader);
++    sqlite3_bcv_request_set_body(pPut, pGrant->aData, pGrant->nData);
++    sqlite3_bcv_request_set_max_response(pPut, 32768, 32768);
++  }else{
++    sqlite3_bcv_job_error(pCtx, SQLITE_NOMEM, 0);
++    bcvS3GrantPutFree(pGrant);
++  }
++  sqlite3_free(zHeader);
++  sqlite3_free(zUrl);
++}
++
++static void bcvS3PutWithGrant(
++  BcvS3 *p, sqlite3_bcv_job *pCtx, const char *zObject,
++  const char *zPath, const unsigned char *aData, int nData,
++  const char *zConditionName, const char *zCondition, const char *zGrantUrl
++){
++  BcvS3GrantPut *pGrant = 0;
++  char *zJsonObject = bcvS3JsonString(zObject);
++  char *zJsonCondition = bcvS3JsonString(zCondition);
++  char *zBody = 0;
++  int rc;
++  if( zConditionName==0 || zCondition==0 || zCondition[0]=='\0'
++   || zJsonObject==0 || zJsonCondition==0
++  ){
++    sqlite3_bcv_job_error(pCtx, SQLITE_MISUSE,
++        "S3 write grants require one conditional object write");
++    sqlite3_free(zJsonObject);
++    sqlite3_free(zJsonCondition);
++    return;
++  }
++  zBody = sqlite3_mprintf("{\"object_key\":%s,\"%s\":%s}",
++      zJsonObject,
++      sqlite3_stricmp(zConditionName, "if-match")==0
++          ? "if_match" : "if_none_match",
++      zJsonCondition
++  );
++  sqlite3_free(zJsonObject);
++  sqlite3_free(zJsonCondition);
++  if( zBody==0 ){
++    sqlite3_bcv_job_error(pCtx, SQLITE_NOMEM, 0);
++    return;
++  }
++  pGrant = sqlite3_malloc(sizeof(BcvS3GrantPut));
++  if( pGrant==0 ){
++    sqlite3_free(zBody);
++    sqlite3_bcv_job_error(pCtx, SQLITE_NOMEM, 0);
++    return;
++  }
++  memset(pGrant, 0, sizeof(BcvS3GrantPut));
++  pGrant->p = p;
++  pGrant->zPath = sqlite3_mprintf("%s", zPath);
++  pGrant->zConditionName = sqlite3_mprintf("%s", zConditionName);
++  pGrant->zCondition = sqlite3_mprintf("%s", zCondition);
++  pGrant->zGrantBody = zBody;
++  pGrant->nData = nData;
++  if( nData>0 ){
++    pGrant->aData = sqlite3_malloc(nData);
++    if( pGrant->aData ) memcpy(pGrant->aData, aData, (size_t)nData);
++  }
++  if( pGrant->zPath==0 || pGrant->zConditionName==0 || pGrant->zCondition==0
++   || (nData>0 && pGrant->aData==0)
++  ){
++    bcvS3GrantPutFree(pGrant);
++    sqlite3_bcv_job_error(pCtx, SQLITE_NOMEM, 0);
++    return;
++  }
++  rc = bcvS3ScheduleGrantPost(pCtx, pGrant, zGrantUrl);
++  if( rc!=SQLITE_OK ){
++    bcvS3GrantPutFree(pGrant);
++    sqlite3_bcv_job_error(pCtx, rc, 0);
++  }
++}
++
+ static void bcvS3Put(
+   sqlite3_bcv_container *pCont, sqlite3_bcv_job *pCtx, const char *zFile,
+   const unsigned char *aData, int nData, const char *zETag
+@@ -2724,12 +3241,35 @@ static void bcvS3Put(
+   char *zPath = zObject ? bcvS3Path(p, zObject) : 0;
+   const char *zMatchName = zETag ? (zETag[0]=='*' && zETag[1]=='\0'
+       ? "if-none-match" : "if-match") : 0;
++  char *zGrantUrl = 0;
++  int rcGrant;
+   if( nData<0 ){
+     sqlite3_bcv_job_error(pCtx, SQLITE_MISUSE, "invalid S3 upload length");
+     sqlite3_free(zObject);
+     sqlite3_free(zPath);
+     return;
+   }
++  rcGrant = sqlite3_bcv_job_write_grant_url(pCtx, &zGrantUrl);
++  if( rcGrant==SQLITE_OK ){
++    if( zObject==0 || zPath==0 ){
++      sqlite3_bcv_job_error(pCtx, SQLITE_NOMEM, 0);
++    }else{
++      bcvS3PutWithGrant(
++          p, pCtx, zObject, zPath, aData, nData,
++          zMatchName, zETag, zGrantUrl
++      );
++    }
++    sqlite3_free(zGrantUrl);
++    sqlite3_free(zObject);
++    sqlite3_free(zPath);
++    return;
++  }else if( rcGrant!=SQLITE_NOTFOUND ){
++    sqlite3_bcv_job_error(pCtx, rcGrant, 0);
++    sqlite3_free(zGrantUrl);
++    sqlite3_free(zObject);
++    sqlite3_free(zPath);
++    return;
++  }
+   pReq = sqlite3_bcv_job_request(pCtx, (void*)"ETag", bcvModulePutCb);
+   if( pReq && zObject && zPath ){
+     bcvS3Sign(p, pCtx, pReq, SQLITE_BCV_METHOD_PUT, zPath, 0,
+@@ -2967,8 +3507,6 @@ static void bcvS3List(
+ ){
+   bcvS3ListFiles(pCont, pCtx, 0);
+ }
+-#endif /* !__EMSCRIPTEN__ -- S3 module */
+-
+ int bcvInstallBuiltinModules(void){
+ #ifndef __EMSCRIPTEN__
+   static sqlite3_bcv_module mAzure = {
+@@ -3001,7 +3539,6 @@ int bcvInstallBuiltinModules(void){
+   if( rc==SQLITE_OK ){
+     rc = bcvCreateModuleUnsafe("google", &mGoogle, 0);
+   }
+-#ifndef __EMSCRIPTEN__
+   if( rc==SQLITE_OK ){
+     static sqlite3_bcv_module mS3 = {
+       bcvS3Open,
+@@ -3015,6 +3552,5 @@ int bcvInstallBuiltinModules(void){
+     };
+     rc = bcvCreateModuleUnsafe("s3", &mS3, 0);
+   }
+-#endif
+   return rc;
+ }
+diff --git a/bcvmodule.h b/bcvmodule.h
+index 88b5cb4..2746890 100644
+--- a/bcvmodule.h
++++ b/bcvmodule.h
+@@ -164,6 +164,23 @@ int sqlite3_bcv_request_set_bearer_auth(
+     sqlite3_bcv_job*, sqlite3_bcv_request*, const char *zFallbackToken
+ );
+ 
++/* Install a module callback that refreshes a request's provider-specific
++** authorization before dispatch and can rebuild it once after 401/403. The
++** callback owns no request state after xFree is called at request teardown. */
++int sqlite3_bcv_request_set_auth_refresh_callback(
++    sqlite3_bcv_request*, void *pApp,
++    int(*xRefresh)(sqlite3_bcv_job*, sqlite3_bcv_request*, void*, int),
++    void(*xFree)(void*)
++);
++void sqlite3_bcv_request_clear_headers(sqlite3_bcv_request*);
++void sqlite3_bcv_request_set_max_response(
++    sqlite3_bcv_request*, int nBody, int nHeaders
++);
++
++/* Invoke VFS auth refresh or the session-bound per-object grant endpoint. */
++int sqlite3_bcv_job_auth_refresh(sqlite3_bcv_job*, int eReason, char **pzAuth);
++int sqlite3_bcv_job_write_grant_url(sqlite3_bcv_job*, char **pzGrantUrl);
++
+ /*
+ ** Set the body of an HTTP(S) request. This is meaningful for PUT and POST
+ ** requests. Parameter aData must point to a buffer nData bytes in size
+diff --git a/bcvutil.c b/bcvutil.c
+index 36680b9..6bab93b 100644
+--- a/bcvutil.c
++++ b/bcvutil.c
+@@ -232,8 +232,12 @@ struct sqlite3_bcv_request {
+   int eMethod;                    /* SQLITE_BCV_METHOD_GET/PUT/POST/DELETE */
+   int nRetry;                     /* # of times request has already failed */
+   int bBearerAuth;                /* Request uses refreshable Bearer auth */
++  int bCustomAuthRefresh;         /* Request uses module-specific auth refresh */
+   int bSkipAuthRefresh;           /* Unauthorized callback just returned a token */
+   int nAuthRetry;                 /* Number of 401/403 retries */
++  void *pAuthRefreshApp;
++  int (*xAuthRefresh)(sqlite3_bcv_job*, sqlite3_bcv_request*, void*, int);
++  void (*xAuthRefreshFree)(void*);
+   i64 iRetryTime;                 /* Do not retry before this time */
+   char *zUri;                     /* URI */
+   char *zUriLog;                  /* URI value for logging */
+@@ -5301,11 +5305,13 @@ void sqlite3_bcv_request_set_method(sqlite3_bcv_request *pReq, int eMethod){
+ }
+ void sqlite3_bcv_request_set_uri(sqlite3_bcv_request *pReq, const char *zUri){
+   if( pReq ){
++    sqlite3_free(pReq->zUri);
+     pReq->zUri = bcvStrdupRc(&pReq->pJob->rc, zUri);
+   }
+ }
+ void sqlite3_bcv_request_set_log(sqlite3_bcv_request *pReq, const char *zUri){
+   if( pReq ){
++    sqlite3_free(pReq->zUriLog);
+     pReq->zUriLog = bcvStrdupRc(&pReq->pJob->rc, zUri);
+   }
+ }
+@@ -5678,6 +5684,27 @@ static int bcvContainerRefreshAuth(
+   );
+ }
+ 
++int sqlite3_bcv_job_auth_refresh(
++  sqlite3_bcv_job *pJob, int eReason, char **pzAuth
++){
++  if( pzAuth==0 ) return SQLITE_MISUSE;
++  *pzAuth = 0;
++  if( pJob==0 ) return SQLITE_MISUSE;
++  return bcvContainerRefreshAuth(pJob->pCont, eReason, pzAuth);
++}
++
++int sqlite3_bcv_job_write_grant_url(
++  sqlite3_bcv_job *pJob, char **pzGrantUrl
++){
++  if( pzGrantUrl==0 ) return SQLITE_MISUSE;
++  *pzGrantUrl = 0;
++  if( pJob==0 || pJob->pCont==0 ) return SQLITE_MISUSE;
++  if( pJob->pCont->xWriteGrant==0 ) return SQLITE_NOTFOUND;
++  return pJob->pCont->xWriteGrant(
++      pJob->pCont->pWriteGrantCtx, pzGrantUrl
++  );
++}
++
+ int sqlite3_bcv_request_set_bearer_auth(
+   sqlite3_bcv_job *pJob,
+   sqlite3_bcv_request *pReq,
+@@ -5696,6 +5723,51 @@ int sqlite3_bcv_request_set_bearer_auth(
+   return rc;
+ }
+ 
++int bcvContainerSetWriteGrantCallback(
++  BcvContainer *p,
++  void *pCtx,
++  int(*xGrant)(void*, char**)
++){
++  if( p==0 || xGrant==0 ) return SQLITE_MISUSE;
++  p->pWriteGrantCtx = pCtx;
++  p->xWriteGrant = xGrant;
++  return SQLITE_OK;
++}
++
++int sqlite3_bcv_request_set_auth_refresh_callback(
++  sqlite3_bcv_request *pReq,
++  void *pApp,
++  int(*xRefresh)(sqlite3_bcv_job*, sqlite3_bcv_request*, void*, int),
++  void(*xFree)(void*)
++){
++  if( pReq==0 || pApp==0 || xRefresh==0 || xFree==0 ) return SQLITE_MISUSE;
++  if( pReq->pJob->pCont==0 || pReq->pJob->pCont->xAuthRefresh==0 ){
++    return SQLITE_NOTFOUND;
++  }
++  if( pReq->xAuthRefresh ) return SQLITE_MISUSE;
++  pReq->pAuthRefreshApp = pApp;
++  pReq->xAuthRefresh = xRefresh;
++  pReq->xAuthRefreshFree = xFree;
++  pReq->bCustomAuthRefresh = 1;
++  return SQLITE_OK;
++}
++
++void sqlite3_bcv_request_clear_headers(sqlite3_bcv_request *pReq){
++  if( pReq ){
++    bcvHttpHeaderFree(pReq->pList);
++    pReq->pList = 0;
++  }
++}
++
++void sqlite3_bcv_request_set_max_response(
++  sqlite3_bcv_request *pReq, int nBody, int nHeaders
++){
++  if( pReq && nBody>=0 && nHeaders>=0 ){
++    pReq->nMaxBody = nBody;
++    pReq->nMaxHdrs = nHeaders;
++  }
++}
++
+ static int bcvRequestReplaceBearerHeader(
+   BcvDispatchReq *pReq,
+   const char *zToken
+@@ -5732,6 +5804,11 @@ static int bcvDispatchRequestAuth(
+ ){
+   char *zToken = 0;
+   int rc;
++  if( pReq->xAuthRefresh ){
++    return pReq->xAuthRefresh(
++        pReq->pJob, pReq, pReq->pAuthRefreshApp, eReason
++    );
++  }
+   if( !pReq->bBearerAuth ) return SQLITE_NOTFOUND;
+   rc = bcvContainerRefreshAuth(pReq->pJob->pCont,eReason,&zToken);
+   if( rc==SQLITE_OK && (zToken==0 || zToken[0]=='\0') ) rc = SQLITE_AUTH;
+@@ -5756,6 +5833,9 @@ static void bcvDispatchReqFree(BcvDispatchReq *pReq){
+   sqlite3_free(pReq->zStatus);
+   sqlite3_free(pReq->body.aData);
+   sqlite3_free(pReq->hdr.aData);
++  if( pReq->xAuthRefreshFree ){
++    pReq->xAuthRefreshFree(pReq->pAuthRefreshApp);
++  }
+   sqlite3_free(pReq);
+ }
+ 
+@@ -6224,9 +6304,10 @@ static int bcvBrowserRequest(BcvDispatchReq *request){
+ static int bcvCurlDebug(
+   CURL *pCurl, curl_infotype eType, char *pData, size_t nData, void *pCtx
+ ){
++  BcvDispatchReq *pReq = (BcvDispatchReq*)pCtx;
+   const char *zPrefix;
+   (void)pCurl;
+-  (void)pCtx;
++  if( pReq && pReq->zUriLog ) return 0;
+   if( eType==CURLINFO_TEXT ){
+     zPrefix = "* ";
+   }else{
+@@ -6381,7 +6462,9 @@ static void bcvDispatchJobUpdate(BcvDispatchJob *pJob){
+ 
+     /* Refresh bearer credentials at the actual dispatch boundary. Requests
+     ** may remain in pPending while earlier uploads are still running. */
+-    if( pReq->bBearerAuth && !pReq->bSkipAuthRefresh ){
++    if( (pReq->bBearerAuth || pReq->bCustomAuthRefresh)
++     && !pReq->bSkipAuthRefresh
++    ){
+       int rcAuth = bcvDispatchRequestAuth(pReq, SQLITE_BCV_AUTH_REQUEST);
+       if( rcAuth!=SQLITE_OK ){
+         pJob->rc = rcAuth==SQLITE_NOMEM ? rcAuth : SQLITE_IOERR_AUTH;
+@@ -6451,6 +6534,7 @@ static void bcvDispatchJobUpdate(BcvDispatchJob *pJob){
+     if( p->bVerbose ){
+       curl_easy_setopt(pCurl, CURLOPT_VERBOSE, 1L);
+       curl_easy_setopt(pCurl, CURLOPT_DEBUGFUNCTION, bcvCurlDebug);
++      curl_easy_setopt(pCurl, CURLOPT_DEBUGDATA, (void*)pReq);
+     }
+ 
+     curl_multi_add_handle(p->pMulti, pCurl);
+@@ -6628,7 +6712,7 @@ static int bcvDispatchBrowserReply(BcvDispatchReq *pReq, int *piDelay){
+   int bRetry = 0;
+   *piDelay = 0;
+ 
+-  if( pReq->bBearerAuth
++  if( (pReq->bBearerAuth || pReq->bCustomAuthRefresh)
+    && (eStatus==HTTP_UNAUTHORIZED || eStatus==HTTP_AUTH_ERROR)
+   ){
+     if( pReq->nAuthRetry==0 ){
+@@ -6907,7 +6991,7 @@ int bcvDispatchRun(BcvDispatch *p, struct curl_waitfd *aFd, int nFd, int ms){
+       const char *zStatus = 0;
+       eStatus = sqlite3_bcv_request_status(pReq, &zStatus);
+     }
+-    if( pReq->bBearerAuth
++    if( (pReq->bBearerAuth || pReq->bCustomAuthRefresh)
+      && pReq->nAuthRetry==0
+      && (eStatus==HTTP_UNAUTHORIZED || eStatus==HTTP_AUTH_ERROR)
+     ){
+@@ -6927,7 +7011,7 @@ int bcvDispatchRun(BcvDispatch *p, struct curl_waitfd *aFd, int nFd, int ms){
+         bcvBufferZero(&pReq->body);
+         bcvBufferZero(&pReq->hdr);
+       }
+-    }else if( !(pReq->bBearerAuth
++    }else if( !((pReq->bBearerAuth || pReq->bCustomAuthRefresh)
+              && (eStatus==HTTP_UNAUTHORIZED || eStatus==HTTP_AUTH_ERROR)) ){
+       bRetry = bcvDispatchShouldRetry(pReq, &iDelay);
+     }
+diff --git a/blockcachevfs.c b/blockcachevfs.c
+index cdd4e9e..cebe0ba 100644
+--- a/blockcachevfs.c
++++ b/blockcachevfs.c
+@@ -265,6 +265,10 @@ struct sqlite3_bcvfs {
+   void *pAuthRefreshCtx;
+   int(*xAuthRefresh)(void*, const char*, const char*, const char*, int, char**);
+ 
++  /* Optional per-session object write-grant endpoint provider. */
++  void *pWriteGrantCtx;
++  int(*xWriteGrant)(void*, char**);
++
+   /* Optional progress callback for upload-plan and completed-block events. */
+   void *pUploadProgressCtx;
+   void(*xUploadProgress)(void*, int, sqlite3_int64, sqlite3_int64);
+@@ -1722,6 +1726,11 @@ static int bcvfsContainerGetBcv(
+         pCont->zStorage, pCont->zAccount, pCont->zContainer
+     );
+   }
++  if( rc==SQLITE_OK && pFs->xWriteGrant ){
++    rc = bcvContainerSetWriteGrantCallback(
++        pWrapper->pBcv, pFs->pWriteGrantCtx, pFs->xWriteGrant
++    );
++  }
+   if( rc==SQLITE_OK ){
+     rc = bcvDispatchNew(&pWrapper->pDisp);
+     if( rc!=SQLITE_OK ){
+@@ -6773,6 +6782,17 @@ int sqlite3_bcvfs_auth_refresh_callback(
+   return SQLITE_OK;
+ }
+ 
++int sqlite3_bcvfs_write_grant_callback(
++  sqlite3_bcvfs *pFs,
++  void *pGrantCtx,
++  int(*xGrant)(void*, char**)
++){
++  if( pFs==0 || xGrant==0 ) return SQLITE_MISUSE;
++  pFs->pWriteGrantCtx = pGrantCtx;
++  pFs->xWriteGrant = xGrant;
++  return SQLITE_OK;
++}
++
+ int sqlite3_bcvfs_upload_progress_callback(
+   sqlite3_bcvfs *pFs,
+   void *pProgressCtx,
+diff --git a/blockcachevfs.h b/blockcachevfs.h
+index bc4b897..4e832d5 100644
+--- a/blockcachevfs.h
++++ b/blockcachevfs.h
+@@ -765,6 +765,15 @@ int sqlite3_bcvfs_auth_refresh_callback(
+   )
+ );
+ 
++/* Configure an optional callback used by session object uploads to fetch a
++** fresh write-grant endpoint immediately before each grant POST. Returned
++** URLs are never retained after that request is constructed. */
++int sqlite3_bcvfs_write_grant_callback(
++  sqlite3_bcvfs *pFs,
++  void *pGrantCtx,
++  int(*xGrant)(void *pCtx, char **pzGrantUrl)
++);
++
+ /* Credential-free terminal storage error context. The callback reports a
+ ** stable phase identifier, an explicit cause kind (SQLite or HTTP), and its
+ ** numeric code. It never receives provider URLs, credentials, or response

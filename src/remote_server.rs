@@ -1,6 +1,8 @@
 //! In-process DoltLite HTTP remote server.
 
 #[cfg(feature = "blockcachevfs")]
+use crate::blockcachevfs::{AuthRefreshReason, S3AuthRefreshOption, S3Credentials};
+#[cfg(feature = "blockcachevfs")]
 pub use crate::blockcachevfs::{
     BlockCacheSessionOptions, CloudSession, SESSION_SCOPE_MAX_FIELD_BYTES, SessionScope,
 };
@@ -50,6 +52,8 @@ pub struct RemoteServerOptions {
     request_timeout: Option<Duration>,
     #[cfg(feature = "blockcachevfs")]
     blockcache_session: Option<BlockCacheSessionOptions>,
+    #[cfg(feature = "blockcachevfs")]
+    s3_auth_refresh: Option<S3AuthRefreshOption>,
     #[cfg(feature = "blockcachevfs")]
     database_open_flags: OpenFlags,
 }
@@ -155,6 +159,26 @@ impl RemoteServerOptions {
         self.blockcache_session = Some(session);
         self
     }
+
+    /// Refresh temporary S3 credentials for a cloud URI anchor without a
+    /// writable session. The URI's storage identity remains fixed.
+    #[cfg(feature = "blockcachevfs")]
+    #[must_use]
+    pub fn s3_auth_refresh<F>(mut self, callback: F) -> Self
+    where
+        F: Fn(
+                &str,
+                &str,
+                &str,
+                AuthRefreshReason,
+            ) -> std::result::Result<S3Credentials, crate::blockcachevfs::AuthError>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.s3_auth_refresh = Some(S3AuthRefreshOption::new(Arc::new(callback)));
+        self
+    }
 }
 
 impl Default for RemoteServerOptions {
@@ -170,6 +194,8 @@ impl Default for RemoteServerOptions {
             request_timeout: None,
             #[cfg(feature = "blockcachevfs")]
             blockcache_session: None,
+            #[cfg(feature = "blockcachevfs")]
+            s3_auth_refresh: None,
             #[cfg(feature = "blockcachevfs")]
             database_open_flags: OpenFlags::default(),
         }
@@ -394,6 +420,13 @@ impl RemoteServer {
         let directory_path = directory.as_ref();
         let cloud_uri = cloud_database_uri(directory_path);
         #[cfg(feature = "blockcachevfs")]
+        if options.s3_auth_refresh.is_some() && options.blockcache_session.is_some() {
+            return Err(remote_server_error(
+                ffi::SQLITE_MISUSE,
+                "S3 anchor refresh and URI session options cannot both be configured",
+            ));
+        }
+        #[cfg(feature = "blockcachevfs")]
         if let Some(session) = options.blockcache_session.as_ref() {
             if let Some(upload_concurrency) = session.upload_concurrency {
                 crate::blockcachevfs::validate_upload_concurrency(upload_concurrency)?;
@@ -450,6 +483,18 @@ impl RemoteServer {
                                 .as_ref()
                                 .expect("should have a storage-failure slot for a URI session"),
                         )),
+                    )?
+                } else if let Some(callback) = options.s3_auth_refresh.as_ref() {
+                    let callback = callback.callback();
+                    Connection::open_with_flags_and_s3_auth_refresh(
+                        uri,
+                        flags,
+                        move |storage: &str,
+                              account: &str,
+                              container: &str,
+                              reason: AuthRefreshReason| {
+                            callback(storage, account, container, reason)
+                        },
                     )?
                 } else {
                     Connection::open_with_flags(uri, flags)?

@@ -92,6 +92,12 @@ pub use crate::bind::BindIndex;
     feature = "blockcachevfs",
     not(all(target_family = "wasm", target_os = "unknown"))
 ))]
+pub use crate::blockcachevfs::S3Credentials;
+#[cfg(all(
+    feature = "remote",
+    feature = "blockcachevfs",
+    not(all(target_family = "wasm", target_os = "unknown"))
+))]
 pub use crate::blockcachevfs::{
     BlockCacheSessionOptions, CloudSession, SESSION_OPERATION_ID_BYTES,
     SESSION_SCOPE_MAX_FIELD_BYTES, SessionOperationId, SessionOperationStatus, SessionScope,
@@ -626,6 +632,52 @@ impl Connection {
             ));
         };
         crate::blockcachevfs::open_connection_uri_with_auth_refresh(uri, flags, callback)
+    }
+
+    /// Open an S3 URI while keeping rotating temporary credentials attached
+    /// to its owned VFS.
+    ///
+    /// The S3 URI fixes its bucket, object prefix, region, endpoint, and
+    /// database. The callback returns the complete current credential tuple
+    /// before cloud requests and after an authorization failure. This entry
+    /// point also works for read-only Emscripten anchors.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `path` is not an S3 BlockCacheVFS URI, if it is
+    /// malformed, if the callback fails, or if the cloud database cannot be
+    /// opened.
+    #[cfg(all(feature = "remote", feature = "blockcachevfs"))]
+    pub fn open_with_flags_and_s3_auth_refresh<P, F>(
+        path: P,
+        flags: OpenFlags,
+        callback: F,
+    ) -> Result<Self>
+    where
+        P: AsRef<Path>,
+        F: Fn(
+                &str,
+                &str,
+                &str,
+                crate::blockcachevfs::AuthRefreshReason,
+            ) -> std::result::Result<
+                crate::blockcachevfs::S3Credentials,
+                crate::blockcachevfs::AuthError,
+            > + Send
+            + Sync
+            + 'static,
+    {
+        let Some(uri) = path
+            .as_ref()
+            .to_str()
+            .filter(|path| path.starts_with("s3://"))
+        else {
+            return Err(Error::SqliteFailure(
+                ffi::Error::new(ffi::SQLITE_MISUSE),
+                Some("S3 credential refresh requires an s3:// BlockCacheVFS URI".into()),
+            ));
+        };
+        crate::blockcachevfs::open_connection_uri_with_s3_auth_refresh(uri, flags, callback)
     }
 
     /// Open a new connection to a SQLite database using the specific flags and

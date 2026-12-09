@@ -153,6 +153,70 @@ pub unsafe extern "C" fn bcv_browser_md5(
     output
 }
 
+/// Compute HMAC-SHA256 for SigV4 requests in the browser transport.
+///
+/// # Safety
+/// Non-empty key and data inputs must point to readable byte ranges. Output
+/// must point to 32 writable bytes and must not overlap the inputs.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn bcv_browser_hmac_sha256(
+    key: *const c_uchar,
+    key_length: usize,
+    data: *const c_uchar,
+    data_length: usize,
+    output: *mut c_uchar,
+) -> c_int {
+    if output.is_null()
+        || (key_length > 0 && key.is_null())
+        || (data_length > 0 && data.is_null())
+        || key_length > isize::MAX as usize
+        || data_length > isize::MAX as usize
+    {
+        return 0;
+    }
+    let key_bytes = if key_length == 0 {
+        &[]
+    } else {
+        // SAFETY: The caller guarantees the readable key range and length
+        // satisfies slice::from_raw_parts' isize bound.
+        unsafe { slice::from_raw_parts(key, key_length) }
+    };
+    let data_bytes = if data_length == 0 {
+        &[]
+    } else {
+        // SAFETY: The caller guarantees the readable data range and length
+        // satisfies slice::from_raw_parts' isize bound.
+        unsafe { slice::from_raw_parts(data, data_length) }
+    };
+
+    const BLOCK_BYTES: usize = 64;
+    let mut key_block = [0_u8; BLOCK_BYTES];
+    if key_bytes.len() > BLOCK_BYTES {
+        let digest = Sha256::digest(key_bytes);
+        key_block[..digest.len()].copy_from_slice(&digest);
+    } else {
+        key_block[..key_bytes.len()].copy_from_slice(key_bytes);
+    }
+    let mut inner_pad = [0x36_u8; BLOCK_BYTES];
+    let mut outer_pad = [0x5c_u8; BLOCK_BYTES];
+    for index in 0..BLOCK_BYTES {
+        inner_pad[index] ^= key_block[index];
+        outer_pad[index] ^= key_block[index];
+    }
+    let mut inner = Sha256::new();
+    inner.update(inner_pad);
+    inner.update(data_bytes);
+    let inner_digest = inner.finalize();
+    let mut outer = Sha256::new();
+    outer.update(outer_pad);
+    outer.update(inner_digest);
+    let digest = outer.finalize();
+    // SAFETY: The caller guarantees a writable 32-byte output range, and the
+    // result was computed before writing so input/output overlap is avoided.
+    unsafe { ptr::copy_nonoverlapping(digest.as_ptr(), output, digest.len()) };
+    1
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -204,6 +268,34 @@ mod tests {
                 0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea, 0x41, 0x41, 0x40, 0xde, 0x5d, 0xae,
                 0x22, 0x23, 0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c, 0xb4, 0x10, 0xff, 0x61,
                 0xf2, 0x00, 0x15, 0xad,
+            ]
+        );
+    }
+
+    #[test]
+    fn hmac_sha256_matches_rfc_4231_case_one() {
+        let key = [0x0b_u8; 20];
+        let data = b"Hi There";
+        let mut digest = [0_u8; 32];
+        // SAFETY: The inputs are readable and digest has the required size.
+        assert_eq!(
+            unsafe {
+                super::bcv_browser_hmac_sha256(
+                    key.as_ptr(),
+                    key.len(),
+                    data.as_ptr(),
+                    data.len(),
+                    digest.as_mut_ptr(),
+                )
+            },
+            1
+        );
+        assert_eq!(
+            digest,
+            [
+                0xb0, 0x34, 0x4c, 0x61, 0xd8, 0xdb, 0x38, 0x53, 0x5c, 0xa8, 0xaf, 0xce, 0xaf, 0x0b,
+                0xf1, 0x2b, 0x88, 0x1d, 0xc2, 0x00, 0xc9, 0x83, 0x3d, 0xa7, 0x26, 0xe9, 0x37, 0x6c,
+                0x2e, 0x32, 0xcf, 0xf7,
             ]
         );
     }

@@ -251,6 +251,191 @@ pub(crate) type AuthRefreshCallback = dyn Fn(&str, &str, &str, AuthRefreshReason
     + Sync
     + 'static;
 
+/// Short-lived S3 credentials used by an S3-backed VFS.
+#[derive(Clone, Eq, PartialEq)]
+pub struct S3Credentials {
+    access_key_id: String,
+    secret_access_key: String,
+    session_token: Option<String>,
+}
+
+impl fmt::Debug for S3Credentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("S3Credentials")
+            .field("credentials", &"[redacted]")
+            .finish()
+    }
+}
+
+impl S3Credentials {
+    /// Construct temporary S3 credentials.
+    ///
+    /// All credential fields are kept private and omitted from `Debug`.
+    /// Empty values or values containing control characters are rejected.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if any credential component is empty or contains a
+    /// control character.
+    pub fn new(
+        access_key_id: impl Into<String>,
+        secret_access_key: impl Into<String>,
+        session_token: Option<String>,
+    ) -> std::result::Result<Self, AuthError> {
+        let access_key_id = access_key_id.into();
+        let secret_access_key = secret_access_key.into();
+        if !valid_s3_access_key_id(&access_key_id)
+            || !valid_s3_credential(&secret_access_key)
+            || session_token
+                .as_deref()
+                .is_some_and(|token| !valid_s3_credential(token))
+        {
+            return Err(AuthError("invalid S3 credential component".into()));
+        }
+        Ok(Self {
+            access_key_id,
+            secret_access_key,
+            session_token,
+        })
+    }
+
+    /// Return the temporary access key ID.
+    #[must_use]
+    pub fn access_key_id(&self) -> &str {
+        &self.access_key_id
+    }
+
+    /// Return the temporary secret access key.
+    #[must_use]
+    pub fn secret_access_key(&self) -> &str {
+        &self.secret_access_key
+    }
+
+    /// Return the optional temporary session token.
+    #[must_use]
+    pub fn session_token(&self) -> Option<&str> {
+        self.session_token.as_deref()
+    }
+
+    fn encode_for_cbs(&self) -> String {
+        format!(
+            "{}\n{}\n{}",
+            self.access_key_id,
+            self.secret_access_key,
+            self.session_token.as_deref().unwrap_or_default()
+        )
+    }
+}
+
+fn valid_s3_credential(value: &str) -> bool {
+    !value.is_empty()
+        && !value
+            .bytes()
+            .any(|byte| byte.is_ascii_control() || byte == 0x7f)
+}
+
+fn valid_s3_access_key_id(value: &str) -> bool {
+    valid_s3_credential(value) && !value.contains('/')
+}
+
+#[cfg(feature = "remote")]
+pub(crate) type S3AuthRefreshCallback = dyn Fn(&str, &str, &str, AuthRefreshReason) -> std::result::Result<S3Credentials, AuthError>
+    + Send
+    + Sync
+    + 'static;
+
+#[cfg(feature = "remote")]
+#[derive(Clone)]
+pub(crate) struct S3AuthRefreshOption(Arc<S3AuthRefreshCallback>);
+
+#[cfg(feature = "remote")]
+impl S3AuthRefreshOption {
+    pub(crate) fn new(callback: Arc<S3AuthRefreshCallback>) -> Self {
+        Self(callback)
+    }
+
+    pub(crate) fn callback(&self) -> Arc<S3AuthRefreshCallback> {
+        Arc::clone(&self.0)
+    }
+}
+
+#[cfg(feature = "remote")]
+impl fmt::Debug for S3AuthRefreshOption {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("S3AuthRefreshOption([configured])")
+    }
+}
+
+#[cfg(feature = "remote")]
+pub(crate) type WriteGrantUrlCallback =
+    dyn Fn() -> std::result::Result<String, AuthError> + Send + Sync + 'static;
+
+#[cfg(feature = "remote")]
+#[derive(Clone)]
+pub(crate) struct WriteGrantUrlState {
+    callback: Arc<WriteGrantUrlCallback>,
+    origin: Arc<Mutex<Option<String>>>,
+}
+
+#[cfg(feature = "remote")]
+impl WriteGrantUrlState {
+    fn new(
+        initial_url: &str,
+        callback: Arc<WriteGrantUrlCallback>,
+    ) -> std::result::Result<Self, AuthError> {
+        let origin = https_origin(initial_url).ok_or_else(|| {
+            AuthError("write grant endpoint must be an absolute HTTPS URL".into())
+        })?;
+        Ok(Self {
+            callback,
+            origin: Arc::new(Mutex::new(Some(origin))),
+        })
+    }
+
+    fn current_url(&self) -> std::result::Result<String, AuthError> {
+        let url = (self.callback)()?;
+        let origin = https_origin(&url).ok_or_else(|| {
+            AuthError("write grant endpoint must be an absolute HTTPS URL".into())
+        })?;
+        let mut configured_origin = self
+            .origin
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match configured_origin.as_deref() {
+            Some(configured_origin) if configured_origin != origin => Err(AuthError(
+                "write grant endpoint origin changed during the session".into(),
+            )),
+            Some(_) => Ok(url),
+            None => {
+                *configured_origin = Some(origin);
+                Ok(url)
+            }
+        }
+    }
+}
+
+#[cfg(feature = "remote")]
+fn https_origin(url: &str) -> Option<String> {
+    let remainder = url.strip_prefix("https://")?;
+    if remainder.contains('#')
+        || remainder
+            .bytes()
+            .any(|byte| byte.is_ascii_control() || byte.is_ascii_whitespace())
+    {
+        return None;
+    }
+    let authority = remainder.split(['/', '?', '#']).next()?;
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority
+            .bytes()
+            .any(|byte| byte.is_ascii_control() || byte.is_ascii_whitespace())
+    {
+        return None;
+    }
+    Some(format!("https://{}", authority.to_ascii_lowercase()))
+}
+
 /// Encode temporary S3 credentials for the CBS authentication callback.
 ///
 /// CBS receives the access key in [`Storage::s3`] and the value returned by
@@ -1096,6 +1281,8 @@ pub struct Builder {
     #[cfg(feature = "remote")]
     auth_refresh: Option<Box<AuthRefreshCallback>>,
     #[cfg(feature = "remote")]
+    write_grant_url: Option<WriteGrantUrlState>,
+    #[cfg(feature = "remote")]
     upload_progress: Option<Arc<UploadProgressCallback>>,
     #[cfg(feature = "remote")]
     storage_failure: Option<StorageFailureSlot>,
@@ -1106,6 +1293,8 @@ struct AuthState {
     callback: Box<AuthCallback>,
     #[cfg(feature = "remote")]
     refresh_callback: Option<Box<AuthRefreshCallback>>,
+    #[cfg(feature = "remote")]
+    write_grant_url: Option<WriteGrantUrlState>,
     #[cfg(feature = "remote")]
     upload_progress: Option<UploadProgressState>,
     #[cfg(feature = "remote")]
@@ -1121,6 +1310,8 @@ impl Builder {
             auth: Box::new(|_, _, _| Err(AuthError("no CBS auth callback configured".into()))),
             #[cfg(feature = "remote")]
             auth_refresh: None,
+            #[cfg(feature = "remote")]
+            write_grant_url: None,
             #[cfg(feature = "remote")]
             upload_progress: None,
             #[cfg(feature = "remote")]
@@ -1160,6 +1351,12 @@ impl Builder {
             + 'static,
     {
         self.auth_refresh = Some(Box::new(callback));
+        self
+    }
+
+    #[cfg(feature = "remote")]
+    pub(crate) fn write_grant_url_callback(mut self, callback: WriteGrantUrlState) -> Self {
+        self.write_grant_url = Some(callback);
         self
     }
 
@@ -1254,6 +1451,8 @@ impl Builder {
             #[cfg(feature = "remote")]
             refresh_callback: self.auth_refresh,
             #[cfg(feature = "remote")]
+            write_grant_url: self.write_grant_url,
+            #[cfg(feature = "remote")]
             upload_progress: self.upload_progress.map(|callback| UploadProgressState {
                 callback,
                 current: Mutex::new(UploadProgress::default()),
@@ -1274,6 +1473,20 @@ impl Builder {
                     fs,
                     auth_ptr,
                     Some(auth_refresh_trampoline),
+                )
+            };
+            if let Err(error) = check(rc) {
+                return Err(destroy_failed(fs, auth, error));
+            }
+        }
+        #[cfg(feature = "remote")]
+        if auth.write_grant_url.is_some() {
+            let auth_ptr = (&mut *auth) as *mut AuthState as *mut c_void;
+            let rc = unsafe {
+                raw::sqlite3_bcvfs_write_grant_callback(
+                    fs,
+                    auth_ptr,
+                    Some(write_grant_url_trampoline),
                 )
             };
             if let Err(error) = check(rc) {
@@ -1906,6 +2119,7 @@ enum CloudStorageUri {
         access_id: String,
         auth_secret: String,
         credentials_to_redact: Vec<String>,
+        credentials: S3Credentials,
     },
 }
 
@@ -2040,6 +2254,10 @@ pub(crate) struct UriSessionContext {
     pub(crate) upload_concurrency: Option<u32>,
     #[cfg(feature = "remote")]
     pub(crate) auth_refresh: Option<Arc<AuthRefreshCallback>>,
+    #[cfg(feature = "remote")]
+    pub(crate) s3_auth_refresh: Option<Arc<S3AuthRefreshCallback>>,
+    #[cfg(feature = "remote")]
+    pub(crate) write_grant_url: Option<WriteGrantUrlState>,
     #[cfg(feature = "remote")]
     pub(crate) upload_progress: Option<Arc<UploadProgressCallback>>,
     #[cfg(feature = "remote")]
@@ -2199,6 +2417,8 @@ pub struct BlockCacheSessionOptions {
     scope: SessionScope,
     operation_id: SessionOperationId,
     auth_refresh: Option<Arc<AuthRefreshCallback>>,
+    s3_auth_refresh: Option<Arc<S3AuthRefreshCallback>>,
+    write_grant_url: Option<WriteGrantUrlState>,
     upload_progress: Option<Arc<UploadProgressCallback>>,
     pub(crate) upload_concurrency: Option<u32>,
 }
@@ -2228,6 +2448,14 @@ impl fmt::Debug for BlockCacheSessionOptions {
             .field("operation_id", &self.operation_id)
             .field("upload_concurrency", &self.upload_concurrency)
             .field("auth_callback_configured", &self.auth_refresh.is_some())
+            .field(
+                "s3_auth_callback_configured",
+                &self.s3_auth_refresh.is_some(),
+            )
+            .field(
+                "write_grant_callback_configured",
+                &self.write_grant_url.is_some(),
+            )
             .field(
                 "upload_progress_callback_configured",
                 &self.upload_progress.is_some(),
@@ -2271,6 +2499,8 @@ impl BlockCacheSessionOptions {
             scope,
             operation_id,
             auth_refresh: None,
+            s3_auth_refresh: None,
+            write_grant_url: None,
             upload_progress: None,
             upload_concurrency: None,
         })
@@ -2303,6 +2533,8 @@ impl BlockCacheSessionOptions {
             scope,
             operation_id,
             auth_refresh: None,
+            s3_auth_refresh: None,
+            write_grant_url: None,
             upload_progress: None,
             upload_concurrency: None,
         })
@@ -2365,6 +2597,51 @@ impl BlockCacheSessionOptions {
     {
         self.auth_refresh = Some(Arc::new(callback));
         self
+    }
+
+    /// Supply rotating temporary S3 credentials for this URI-owned session.
+    ///
+    /// The callback runs before S3 requests and once after an authorization
+    /// failure. It returns the complete access-key ID, secret, and optional
+    /// session-token tuple. The URI's bucket, prefix, region, endpoint, and
+    /// database remain fixed.
+    #[must_use]
+    pub fn s3_auth_refresh<F>(mut self, callback: F) -> Self
+    where
+        F: Fn(&str, &str, &str, AuthRefreshReason) -> std::result::Result<S3Credentials, AuthError>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.s3_auth_refresh = Some(Arc::new(callback));
+        self
+    }
+
+    /// Supply the initial and current per-object write-grant endpoint for this session.
+    ///
+    /// The initial URL pins the endpoint origin. The callback is called for
+    /// each object PUT, allowing its signed path to rotate while rejecting an
+    /// origin change. The returned URL and object bytes are never retained by
+    /// this API after the corresponding grant request completes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error unless the initial URL is an absolute HTTPS URL with
+    /// no user information or fragment.
+    #[must_use]
+    pub fn write_grant_url_callback<F>(
+        mut self,
+        initial_url: impl AsRef<str>,
+        callback: F,
+    ) -> std::result::Result<Self, AuthError>
+    where
+        F: Fn() -> std::result::Result<String, AuthError> + Send + Sync + 'static,
+    {
+        self.write_grant_url = Some(WriteGrantUrlState::new(
+            initial_url.as_ref(),
+            Arc::new(callback),
+        )?);
+        Ok(self)
     }
 
     /// Report cumulative, complete-block upload progress for this URI-owned VFS.
@@ -2453,10 +2730,13 @@ impl BlockCacheSessionOptions {
 
     /// Attach the configured static VFS with this payload's validated scope.
     pub(crate) fn attach(&self) -> Result<SessionAttachment> {
-        if self.auth_refresh.is_some() {
+        if self.auth_refresh.is_some()
+            || self.s3_auth_refresh.is_some()
+            || self.write_grant_url.is_some()
+        {
             return Err(session_error(
                 ffi::SQLITE_MISUSE,
-                "credential refresh callbacks require a session-owned GCS URI",
+                "cloud credential and write-grant callbacks require a session-owned cloud URI",
             ));
         }
         if self.upload_progress.is_some() {
@@ -2501,6 +2781,8 @@ impl BlockCacheSessionOptions {
             operation_id: self.operation_id,
             upload_concurrency: self.upload_concurrency,
             auth_refresh: self.auth_refresh.as_ref().map(Arc::clone),
+            s3_auth_refresh: self.s3_auth_refresh.as_ref().map(Arc::clone),
+            write_grant_url: self.write_grant_url.clone(),
             upload_progress: self.upload_progress.as_ref().map(Arc::clone),
             storage_failure,
         }
@@ -2715,6 +2997,8 @@ impl CloudSession {
 struct UriOpenCallbacks {
     #[cfg(feature = "remote")]
     auth_refresh: Option<Arc<AuthRefreshCallback>>,
+    #[cfg(feature = "remote")]
+    s3_auth_refresh: Option<Arc<S3AuthRefreshCallback>>,
 }
 
 pub(crate) fn open_connection_uri(uri: &str, flags: OpenFlags) -> Result<Connection> {
@@ -2749,6 +3033,30 @@ where
         None,
         UriOpenCallbacks {
             auth_refresh: Some(Arc::new(callback)),
+            s3_auth_refresh: None,
+        },
+    )
+}
+
+#[cfg(feature = "remote")]
+pub(crate) fn open_connection_uri_with_s3_auth_refresh<F>(
+    uri: &str,
+    flags: OpenFlags,
+    callback: F,
+) -> Result<Connection>
+where
+    F: Fn(&str, &str, &str, AuthRefreshReason) -> std::result::Result<S3Credentials, AuthError>
+        + Send
+        + Sync
+        + 'static,
+{
+    open_connection_uri_inner(
+        uri,
+        flags,
+        None,
+        UriOpenCallbacks {
+            auth_refresh: None,
+            s3_auth_refresh: Some(Arc::new(callback)),
         },
     )
 }
@@ -2872,10 +3180,45 @@ fn open_connection_uri_inner(
     };
 
     #[cfg(feature = "remote")]
-    let auth_refresh = session
+    let google_auth_refresh = session
         .as_ref()
         .and_then(|session| session.auth_refresh.as_ref().map(Arc::clone))
         .or(callbacks.auth_refresh);
+    #[cfg(feature = "remote")]
+    let s3_auth_refresh = session
+        .as_ref()
+        .and_then(|session| session.s3_auth_refresh.as_ref().map(Arc::clone))
+        .or(callbacks.s3_auth_refresh);
+    #[cfg(feature = "remote")]
+    let write_grant_url = session
+        .as_ref()
+        .and_then(|session| session.write_grant_url.clone());
+    #[cfg(feature = "remote")]
+    let auth_refresh: Option<Arc<AuthRefreshCallback>> = match &uri.storage {
+        CloudStorageUri::Google { .. } => {
+            if s3_auth_refresh.is_some() || write_grant_url.is_some() {
+                return Err(cbs_uri_error(
+                    "S3 credentials and write grants require an S3 URI",
+                ));
+            }
+            google_auth_refresh
+        }
+        CloudStorageUri::S3 { .. } => {
+            if google_auth_refresh.is_some() {
+                return Err(cbs_uri_error(
+                    "string credential refresh callbacks require a GCS URI",
+                ));
+            }
+            s3_auth_refresh.map(|callback| {
+                Arc::new(
+                    move |storage: &str, account: &str, container: &str, reason| {
+                        callback(storage, account, container, reason)
+                            .map(|credentials| credentials.encode_for_cbs())
+                    },
+                ) as Arc<AuthRefreshCallback>
+            })
+        }
+    };
     #[cfg(feature = "remote")]
     let upload_progress = session
         .as_ref()
@@ -2884,13 +3227,6 @@ fn open_connection_uri_inner(
     let storage_failure = session
         .as_ref()
         .map(|session| Arc::clone(&session.storage_failure));
-    #[cfg(feature = "remote")]
-    if auth_refresh.is_some() && !matches!(&uri.storage, CloudStorageUri::Google { .. }) {
-        return Err(cbs_uri_error(
-            "credential refresh callbacks require a GCS URI",
-        ));
-    }
-
     let name = format!("rusqdoltlite-bcvfs-{}-{id}", std::process::id());
     #[cfg(feature = "remote")]
     let auth_refresh_for_initial = auth_refresh.as_ref().map(Arc::clone);
@@ -2901,7 +3237,7 @@ fn open_connection_uri_inner(
             if let Some(callback) = auth_refresh_for_initial.as_ref() {
                 let token = callback(storage, account, container, AuthRefreshReason::Request)
                     .map_err(|_| AuthError("cloud URI credential provider failed".to_owned()))?;
-                if !valid_refresh_token(&token) {
+                if !valid_refresh_value(storage, &token) {
                     return Err(AuthError(
                         "cloud URI credential provider returned an invalid token".to_owned(),
                     ));
@@ -2921,6 +3257,10 @@ fn open_connection_uri_inner(
         builder = builder.auth_refresh_callback(move |storage, account, container, reason| {
             callback(storage, account, container, reason)
         });
+    }
+    #[cfg(feature = "remote")]
+    if let Some(callback) = write_grant_url {
+        builder = builder.write_grant_url_callback(callback);
     }
     #[cfg(feature = "remote")]
     if let Some(callback) = upload_progress {
@@ -3166,6 +3506,12 @@ impl CloudConnectionUri {
                     }
                 })
                 .transpose()?;
+            let credentials = S3Credentials::new(
+                access_id.clone(),
+                secret_access_key.clone(),
+                session_token.clone(),
+            )
+            .map_err(|_| cbs_uri_error("invalid S3 credentials"))?;
             let auth_secret = match session_token.as_deref() {
                 Some(session_token) => {
                     s3_secret_with_session_token(&secret_access_key, session_token)
@@ -3173,7 +3519,7 @@ impl CloudConnectionUri {
                 }
                 None => secret_access_key.clone(),
             };
-            let mut credentials_to_redact = vec![access_id.clone(), secret_access_key];
+            let mut credentials_to_redact = vec![access_id.clone(), secret_access_key.clone()];
             if let Some(session_token) = session_token {
                 credentials_to_redact.push(session_token);
             }
@@ -3183,6 +3529,7 @@ impl CloudConnectionUri {
                 access_id,
                 auth_secret,
                 credentials_to_redact,
+                credentials,
             }
         };
         let database = options
@@ -3339,6 +3686,18 @@ impl CloudConnectionUri {
         match &self.storage {
             CloudStorageUri::Google { access_token, .. } => Some(access_token),
             CloudStorageUri::S3 { .. } => None,
+        }
+    }
+
+    /// Return the credentials decoded from an S3 URI, or `None` for GCS.
+    ///
+    /// The returned value is secret material. Its `Debug` representation is
+    /// redacted; avoid logging values returned by its accessors.
+    #[must_use]
+    pub fn s3_credentials(&self) -> Option<S3Credentials> {
+        match &self.storage {
+            CloudStorageUri::S3 { credentials, .. } => Some(credentials.clone()),
+            CloudStorageUri::Google { .. } => None,
         }
     }
 
@@ -3888,6 +4247,22 @@ fn valid_refresh_token(token: &str) -> bool {
 }
 
 #[cfg(feature = "remote")]
+fn valid_refresh_value(storage: &str, value: &str) -> bool {
+    if storage.eq_ignore_ascii_case("s3") {
+        let mut parts = value.split('\n');
+        let access_key_id = parts.next().unwrap_or_default();
+        let secret_access_key = parts.next().unwrap_or_default();
+        let session_token = parts.next().unwrap_or_default();
+        parts.next().is_none()
+            && valid_s3_access_key_id(access_key_id)
+            && valid_s3_credential(secret_access_key)
+            && (session_token.is_empty() || valid_s3_credential(session_token))
+    } else {
+        valid_refresh_token(value)
+    }
+}
+
+#[cfg(feature = "remote")]
 unsafe extern "C" fn auth_refresh_trampoline(
     ctx: *mut c_void,
     storage: *const c_char,
@@ -3919,7 +4294,10 @@ unsafe extern "C" fn auth_refresh_trampoline(
     let Some(Some(token)) = result.ok() else {
         return crate::ffi::SQLITE_IOERR_AUTH;
     };
-    if !valid_refresh_token(&token) {
+    let storage_name = unsafe { CStr::from_ptr(storage) }
+        .to_str()
+        .unwrap_or_default();
+    if !valid_refresh_value(storage_name, &token) {
         return crate::ffi::SQLITE_IOERR_AUTH;
     }
     let Some(length) = token
@@ -3937,6 +4315,41 @@ unsafe extern "C" fn auth_refresh_trampoline(
         ptr::copy_nonoverlapping(token.as_ptr(), token_ptr, token.len());
         *token_ptr.add(token.len()) = 0;
         *out = token_ptr.cast();
+    }
+    crate::ffi::SQLITE_OK
+}
+
+#[cfg(feature = "remote")]
+unsafe extern "C" fn write_grant_url_trampoline(ctx: *mut c_void, out: *mut *mut c_char) -> c_int {
+    if out.is_null() || ctx.is_null() {
+        return crate::ffi::SQLITE_IOERR_AUTH;
+    }
+    unsafe { *out = ptr::null_mut() };
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let state = unsafe { &*(ctx as *const AuthState) };
+        state.write_grant_url.as_ref()?.current_url().ok()
+    }));
+    let Some(Some(url)) = result.ok() else {
+        return crate::ffi::SQLITE_IOERR_AUTH;
+    };
+    if url.len() > 8192 || https_origin(&url).is_none() {
+        return crate::ffi::SQLITE_IOERR_AUTH;
+    }
+    let Some(length) = url
+        .len()
+        .checked_add(1)
+        .and_then(|value| c_int::try_from(value).ok())
+    else {
+        return crate::ffi::SQLITE_TOOBIG;
+    };
+    let url_ptr = unsafe { crate::ffi::sqlite3_malloc(length) }.cast::<u8>();
+    if url_ptr.is_null() {
+        return crate::ffi::SQLITE_NOMEM;
+    }
+    unsafe {
+        ptr::copy_nonoverlapping(url.as_ptr(), url_ptr, url.len());
+        *url_ptr.add(url.len()) = 0;
+        *out = url_ptr.cast();
     }
     crate::ffi::SQLITE_OK
 }
@@ -4227,6 +4640,77 @@ mod tests {
     }
 
     #[test]
+    fn s3_credentials_are_typed_and_redacted() {
+        let credentials = S3Credentials::new("access-id", "secret-key", Some("session".into()))
+            .expect("valid S3 credentials");
+
+        assert_eq!(credentials.access_key_id(), "access-id");
+        assert_eq!(credentials.secret_access_key(), "secret-key");
+        assert_eq!(credentials.session_token(), Some("session"));
+        assert_eq!(credentials, credentials.clone());
+        let debug = format!("{credentials:?}");
+        for secret in ["access-id", "secret-key", "session"] {
+            assert!(!debug.contains(secret), "debug leaked {secret}");
+        }
+        assert!(debug.contains("[redacted]"));
+
+        for invalid in ["", "bad\nvalue", "bad\0value"] {
+            assert!(S3Credentials::new(invalid, "secret-key", None).is_err());
+            assert!(S3Credentials::new("access-id", invalid, None).is_err());
+            assert!(S3Credentials::new("access-id", "secret-key", Some(invalid.into())).is_err());
+        }
+        assert!(S3Credentials::new("access/id", "secret-key", None).is_err());
+    }
+
+    #[cfg(feature = "remote")]
+    #[test]
+    fn write_grant_callback_rotates_path_but_pins_initial_https_origin() {
+        let current_url = Arc::new(Mutex::new(
+            "https://objects.example/grant/v1?token=initial".to_owned(),
+        ));
+        let callback_url = Arc::clone(&current_url);
+        let state = WriteGrantUrlState::new(
+            "https://objects.example/grant/v1?token=initial",
+            Arc::new(move || {
+                Ok(callback_url
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone())
+            }),
+        )
+        .expect("valid initial grant URL");
+
+        assert_eq!(
+            state.current_url().expect("initial URL is returned"),
+            "https://objects.example/grant/v1?token=initial"
+        );
+        *current_url
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            "https://objects.example/grant/v2?token=rotated".to_owned();
+        assert_eq!(
+            state
+                .current_url()
+                .expect("rotated URL has the same origin"),
+            "https://objects.example/grant/v2?token=rotated"
+        );
+        *current_url
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            "https://other.example/grant/v3?token=changed-origin".to_owned();
+        assert!(state.current_url().is_err());
+
+        for invalid in [
+            "http://objects.example/grant",
+            "https:///grant",
+            "https://user@objects.example/grant",
+            "https://objects.example/grant#fragment",
+        ] {
+            assert!(WriteGrantUrlState::new(invalid, Arc::new(|| Ok(invalid.to_owned()))).is_err());
+        }
+    }
+
+    #[test]
     fn gcs_uri_constructor_encodes_values_and_tracks_credential_free_identity() {
         for bucket in ["bucket/other", "bucket?other", "bucket#other"] {
             assert!(
@@ -4339,6 +4823,12 @@ mod tests {
             "s3://bucket/repo?vfs=blockcachevfs&region=us-east-1&access_id=s3-secret-id&secret_access_key=s3-secret-key&session_token=s3-session-token",
         )
         .expect("parse S3 URI");
+        let credentials = s3
+            .s3_credentials()
+            .expect("should return parsed S3 credentials");
+        assert_eq!(credentials.access_key_id(), "s3-secret-id");
+        assert_eq!(credentials.secret_access_key(), "s3-secret-key");
+        assert_eq!(credentials.session_token(), Some("s3-session-token"));
         let s3_debug = format!("{s3:?}");
         for credential in ["s3-secret-id", "s3-secret-key", "s3-session-token"] {
             assert!(!s3_debug.contains(credential), "debug leaked {credential}");
