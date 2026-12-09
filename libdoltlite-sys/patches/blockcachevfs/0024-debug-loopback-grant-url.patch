@@ -1,6 +1,6 @@
 --- a/bcvmodule.c
 +++ b/bcvmodule.c
-@@ -2965,19 +2965,96 @@
+@@ -2965,19 +2965,98 @@
    return SQLITE_ERROR;
  }
  
@@ -95,9 +95,11 @@
    zPathStart = strchr(zAuthority, '/');
    if( zPathStart==0 ) return 0;
    if( memchr(zAuthority, '@', (size_t)(zPathStart-zAuthority)) ) return 0;
++#ifdef BCV_DEBUG_LOOPBACK_HTTP
 +  if( bLoopbackHttp
 +   && !bcvS3GrantLoopbackAuthority(zAuthority,(int)(zPathStart-zAuthority))
 +  ) return 0;
++#endif
    zQuery = strchr(zPathStart, '?');
    if( zQuery==0 || zQuery[1]=='\0' ) return 0;
    zEnd = zQuery;
