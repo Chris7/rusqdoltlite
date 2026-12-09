@@ -383,8 +383,8 @@ impl WriteGrantUrlState {
         initial_url: &str,
         callback: Arc<WriteGrantUrlCallback>,
     ) -> std::result::Result<Self, AuthError> {
-        let origin = https_origin(initial_url).ok_or_else(|| {
-            AuthError("write grant endpoint must be an absolute HTTPS URL".into())
+        let origin = write_grant_origin(initial_url).ok_or_else(|| {
+            AuthError("write grant endpoint must use HTTPS or debug-only loopback HTTP".into())
         })?;
         Ok(Self {
             callback,
@@ -394,8 +394,8 @@ impl WriteGrantUrlState {
 
     fn current_url(&self) -> std::result::Result<String, AuthError> {
         let url = (self.callback)()?;
-        let origin = https_origin(&url).ok_or_else(|| {
-            AuthError("write grant endpoint must be an absolute HTTPS URL".into())
+        let origin = write_grant_origin(&url).ok_or_else(|| {
+            AuthError("write grant endpoint must use HTTPS or debug-only loopback HTTP".into())
         })?;
         let mut configured_origin = self
             .origin
@@ -415,8 +415,14 @@ impl WriteGrantUrlState {
 }
 
 #[cfg(feature = "remote")]
-fn https_origin(url: &str) -> Option<String> {
-    let remainder = url.strip_prefix("https://")?;
+fn write_grant_origin(url: &str) -> Option<String> {
+    let (scheme, remainder) = if let Some(remainder) = url.strip_prefix("https://") {
+        ("https", remainder)
+    } else if cfg!(debug_assertions) {
+        ("http", url.strip_prefix("http://")?)
+    } else {
+        return None;
+    };
     if remainder.contains('#')
         || remainder
             .bytes()
@@ -425,6 +431,15 @@ fn https_origin(url: &str) -> Option<String> {
         return None;
     }
     let authority = remainder.split(['/', '?', '#']).next()?;
+    let host = grant_endpoint_host(authority)?;
+    if scheme == "http" && !is_loopback_host(host) {
+        return None;
+    }
+    Some(format!("{}://{}", scheme, authority.to_ascii_lowercase()))
+}
+
+#[cfg(feature = "remote")]
+fn grant_endpoint_host(authority: &str) -> Option<&str> {
     if authority.is_empty()
         || authority.contains('@')
         || authority
@@ -433,7 +448,42 @@ fn https_origin(url: &str) -> Option<String> {
     {
         return None;
     }
-    Some(format!("https://{}", authority.to_ascii_lowercase()))
+    if let Some(bracketed) = authority.strip_prefix('[') {
+        let (host, suffix) = bracketed.split_once(']')?;
+        host.parse::<std::net::Ipv6Addr>().ok()?;
+        if !suffix.is_empty() {
+            valid_grant_endpoint_port(suffix.strip_prefix(':')?)?;
+        }
+        return Some(host);
+    }
+    let host = match authority.rsplit_once(':') {
+        Some((host, port)) if !host.contains(':') => {
+            valid_grant_endpoint_port(port)?;
+            host
+        }
+        Some(_) => return None,
+        None => authority,
+    };
+    (!host.is_empty()).then_some(host)
+}
+
+#[cfg(feature = "remote")]
+fn valid_grant_endpoint_port(port: &str) -> Option<()> {
+    if port.is_empty()
+        || !port.bytes().all(|byte| byte.is_ascii_digit())
+        || port.parse::<u16>().ok().filter(|port| *port != 0).is_none()
+    {
+        return None;
+    }
+    Some(())
+}
+
+#[cfg(feature = "remote")]
+fn is_loopback_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|address| address.is_loopback())
 }
 
 /// Encode temporary S3 credentials for the CBS authentication callback.
@@ -2627,7 +2677,8 @@ impl BlockCacheSessionOptions {
     /// # Errors
     ///
     /// Returns an error unless the initial URL is an absolute HTTPS URL with
-    /// no user information or fragment.
+    /// no user information or fragment. Debug builds also accept HTTP for
+    /// `localhost`, `127.0.0.0/8`, and `::1` to support local test servers.
     #[must_use]
     pub fn write_grant_url_callback<F>(
         mut self,
@@ -4332,7 +4383,7 @@ unsafe extern "C" fn write_grant_url_trampoline(ctx: *mut c_void, out: *mut *mut
     let Some(Some(url)) = result.ok() else {
         return crate::ffi::SQLITE_IOERR_AUTH;
     };
-    if url.len() > 8192 || https_origin(&url).is_none() {
+    if url.len() > 8192 || write_grant_origin(&url).is_none() {
         return crate::ffi::SQLITE_IOERR_AUTH;
     }
     let Some(length) = url
@@ -4707,6 +4758,50 @@ mod tests {
             "https://objects.example/grant#fragment",
         ] {
             assert!(WriteGrantUrlState::new(invalid, Arc::new(|| Ok(invalid.to_owned()))).is_err());
+        }
+    }
+
+    #[cfg(feature = "remote")]
+    #[test]
+    fn write_grant_http_is_limited_to_debug_loopback_origins() {
+        for initial_url in [
+            "http://localhost:8080/grant",
+            "http://127.0.0.1:8080/grant",
+            "http://127.255.254.9:8080/grant",
+            "http://[::1]:8080/grant",
+        ] {
+            let current_url = initial_url.to_owned();
+            let callback_url = current_url.clone();
+            let state =
+                WriteGrantUrlState::new(&current_url, Arc::new(move || Ok(callback_url.clone())));
+            if cfg!(debug_assertions) {
+                assert_eq!(
+                    state
+                        .expect("should accept HTTP loopback grant URL in debug builds")
+                        .current_url()
+                        .expect("should return HTTP loopback grant URL in debug builds"),
+                    initial_url
+                );
+            } else {
+                assert!(
+                    state.is_err(),
+                    "accepted HTTP loopback grant URL in release build: {initial_url}"
+                );
+            }
+        }
+
+        for invalid_url in [
+            "http://objects.example/grant",
+            "http://192.168.1.2:8080/grant",
+            "http://127.0.0.1.evil:8080/grant",
+            "http://127.0.0.1:invalid/grant",
+            "http://127.0.0.1@objects.example/grant",
+        ] {
+            assert!(
+                WriteGrantUrlState::new(invalid_url, Arc::new(|| Ok(invalid_url.to_owned())))
+                    .is_err(),
+                "accepted non-loopback or malformed HTTP grant URL {invalid_url}"
+            );
         }
     }
 

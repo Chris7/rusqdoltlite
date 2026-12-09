@@ -331,3 +331,7 @@ response access to x-goog-generation and x-goog-hash for CBS generation
 tracking and CRC32C validation. A custom endpoint or emulator must allow the
 app origin, Authorization, Content-Type, and X-Goog-Hash request headers and
 expose those two response headers.
+
+Debug builds also allow the write-grant callback and returned upload URL to use
+HTTP only for localhost and loopback IPs, so local test servers can exercise
+the direct-write path. Release builds require HTTPS.
