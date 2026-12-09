@@ -4299,7 +4299,8 @@ fn valid_refresh_token(token: &str) -> bool {
 
 #[cfg(feature = "remote")]
 fn valid_refresh_value(storage: &str, value: &str) -> bool {
-    if storage.eq_ignore_ascii_case("s3") {
+    let provider = storage.split('?').next().unwrap_or_default();
+    if provider.eq_ignore_ascii_case("s3") {
         let mut parts = value.split('\n');
         let access_key_id = parts.next().unwrap_or_default();
         let secret_access_key = parts.next().unwrap_or_default();
@@ -4711,6 +4712,36 @@ mod tests {
             assert!(S3Credentials::new("access-id", "secret-key", Some(invalid.into())).is_err());
         }
         assert!(S3Credentials::new("access/id", "secret-key", None).is_err());
+    }
+
+    #[cfg(feature = "remote")]
+    #[test]
+    fn refresh_values_follow_s3_provider_selector_with_parameters() {
+        let credentials = "access-id\nsecret-key\nsession-token";
+        for selector in [
+            "s3",
+            "s3?region=us-east-1",
+            "s3?region=us-east-1&endpoint=http://127.0.0.1:4566",
+        ] {
+            assert!(
+                valid_refresh_value(selector, credentials),
+                "rejected S3 refresh credentials for selector {selector}"
+            );
+            assert!(
+                !valid_refresh_value(selector, "access-id\n"),
+                "accepted incomplete S3 refresh credentials for selector {selector}"
+            );
+        }
+
+        assert!(valid_refresh_value("google", "gcs-bearer-token"));
+        assert!(valid_refresh_value(
+            "google?endpoint=http://127.0.0.1:4443/",
+            "gcs-bearer-token"
+        ));
+        assert!(!valid_refresh_value(
+            "google?endpoint=http://127.0.0.1:4443/",
+            "bad\ntoken"
+        ));
     }
 
     #[cfg(feature = "remote")]
