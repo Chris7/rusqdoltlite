@@ -27,7 +27,33 @@ To update DoltLite:
 matches. A failed build is an upgrade-review signal, not permission to silently
 skip a local change.
 
-## Current DoltLite master snapshot 2026-12-10 (`d6f72cc`)
+## Current DoltLite master snapshot 2026-12-10 (`2a7e4ce`)
+
+The pristine source is pinned to upstream commit
+`2a7e4ce51b405804781f4c50b5d07eaa26fa12a8`. Compared with `d6f72cc`, the
+amalgamation adds bulk `dolt_add` ignore caching and classifies staged renames
+using their current working-table names before checking stale names against
+`dolt_ignore`. A focused native SQL regression for conflicting ignore rules on
+an unchanged table and a renamed table passed 2/2 on `2a7e4ce`.
+On `d6f72cc`, the unchanged-table case returns a conflicting-pattern error for
+`stable_table`. The rename case returns the same error for the removed
+`old_table` name.
+
+The BLAKE3 full-chunk dispatcher now sends AVX512 and AVX2 kernels batches of
+16 and 8 items, respectively. It still calls the same wide-vector kernels and
+does not change their calling conventions or the unoptimized Win64 GCC build
+conditions. A GCC 15.2 Win64 `-O0` probe under Wine 10 confirms that
+`0013-blake3-win64-gcc-vector-abi.patch` remains necessary: pristine `2a7e4ce`
+passes five short KATs, then crashes in AVX2 `vmovdqa` on a 16,384-byte,
+16-chunk hash. The same source with `0013` passes all 11 native KATs, including
+reference lengths through 16,384 bytes and batch-equivalence checks. The other
+tracked core and CBS patches do not overlap the new `dolt_add` behavior.
+
+The final `upgrade_git.sh` run applied patches `0001`-`0013`, regenerated both
+bindings, and passed 211 unit tests, 53 doctests (3 ignored), 2 compile-fail
+doctests, and 30 remote-server tests.
+
+## Previous DoltLite master snapshot 2026-12-10 (`d6f72cc`)
 
 The pristine source is pinned to master merge commit
 `d6f72cc59ed840e213da59010f1b639e19848956`. It merges the `8c68375` snapshot

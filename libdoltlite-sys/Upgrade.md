@@ -10,18 +10,21 @@ Use `upgrade_git.sh` to fetch the exact upstream Git ref configured by
 remote sources, regenerates bindings, checks the local patch series, and runs
 the same bundled test suites. Commit SHAs and release tags are supported; the
 current vendored source is DoltLite master snapshot
-`d6f72cc59ed840e213da59010f1b639e19848956` from 2026-12-10.
+`2a7e4ce51b405804781f4c50b5d07eaa26fa12a8` from 2026-12-10.
 
-The upstream merge from `8c683753` to `d6f72cc` adds a zero-allocation
-metadata commit fast path for catalog, workspace, and refs data, plus
-4 KiB-aligned zero-tail writes. The generated source comparison shows
-`doltlite.c` is the only vendored file changed from `8c683753`; the
-remote-server/client sidecars, public header, and both bindings match
-byte-for-byte. The merge does not change the HTTP reader, client transport, or
-remote-server sidecar sources. The full upgrader run against `d6f72cc` fetched
-the exact commit, applied patches 0001-0013 in order, regenerated both
-bindings, and passed 211 unit tests, 53 doctests (3 ignored), 2 compile-fail
-doctests, and the remote-server suite (29/29).
+The `8c683753` update added upstream streaming support for valid chunked HTTP
+responses and idle-deadline refresh after socket progress. The `d6f72cc` merge
+added a zero-allocation metadata commit fast path for catalog, workspace, and
+refs data, plus 4 KiB-aligned zero-tail writes. The latest `2a7e4ce` merge
+improves `dolt_add` ignore classification for table renames and bounds BLAKE3
+AVX2 and AVX512 dispatch batches.
+
+Comparing pristine `2a7e4ce` with `d6f72cc` shows that only
+`libdoltlite-sys/doltlite/doltlite.c` changed. The public header, remote
+server/client sidecars, and both generated bindings match byte-for-byte. The
+full `upgrade_git.sh` run fetched the exact commit, applied patches 0001-0013
+in order, regenerated both bindings, and passed 211 unit tests, 53 doctests (3
+ignored), 2 compile-fail doctests, and the remote-server suite (30/30).
 
 See the [DoltLite patch ledger](patches/README.md) for patch decisions and
 per-snapshot measurements.

@@ -498128,7 +498128,14 @@ void blake3_hash_full_chunks_simd(const uint8_t *const *inputs,
   MAYBE_UNUSED(features);
 #if !defined(BLAKE3_NO_AVX512)
   if ((features & (AVX512F | AVX512VL)) == (AVX512F | AVX512VL)) {
-    blake3_hash_full_chunks_avx512(inputs, counters, n, outs);
+    while (n > 0) {
+      size_t batch = (n < 16) ? n : 16;
+      blake3_hash_full_chunks_avx512(inputs, counters, batch, outs);
+      inputs += batch;
+      counters += batch;
+      outs += batch;
+      n -= batch;
+    }
     return;
   }
 #endif
@@ -498140,7 +498147,14 @@ void blake3_hash_full_chunks_simd(const uint8_t *const *inputs,
 #endif
 #if !defined(BLAKE3_NO_AVX2)
   if (features & AVX2) {
-    blake3_hash_full_chunks_avx2(inputs, counters, n, outs);
+    while (n > 0) {
+      size_t batch = (n < 8) ? n : 8;
+      blake3_hash_full_chunks_avx2(inputs, counters, batch, outs);
+      inputs += batch;
+      counters += batch;
+      outs += batch;
+      n -= batch;
+    }
     return;
   }
 #endif
@@ -560419,6 +560433,14 @@ int doltliteVtabSkipIgnored(sqlite3 *db, sqlite3_vtab *pVtab,
 
 typedef struct DoltliteIgnoreSet DoltliteIgnoreSet;
 void doltliteIgnoreSetFree(DoltliteIgnoreSet*);
+int doltliteCheckIgnoreAt(
+  sqlite3 *db,
+  const char *zName,
+  int *pIgnored,
+  const ProllyHash *pCatalog,
+  DoltliteIgnoreSet **ppSet,
+  char **pzErr
+);
 int doltliteCheckIgnoreContextAt(
   sqlite3 *db,
   sqlite3_context *context,
@@ -566588,6 +566610,41 @@ static int addComposeStageAllMaster(
   return rc;
 }
 
+static int addWorkingTableUnchanged(
+  const AddStageAllCtx *p, const struct TableEntry *pWorking
+){
+  const char *zName = pWorking->zName;
+  const struct TableEntry *pStaged =
+      doltliteFindTableByName(p->aStaged, p->nStaged, zName);
+  return pStaged
+      && pStaged->flags==pWorking->flags
+      && prollyHashCompare(&pStaged->root, &pWorking->root)==0
+      && prollyHashCompare(&pStaged->schemaHash, &pWorking->schemaHash)==0
+      && !doltliteIndexSchemaRowsDifferForTable(p->aStagedSchema, p->nStagedSchema,
+                                               p->aWorkSchema, p->nWorkSchema,
+                                               zName);
+}
+
+static int addCheckWorkingIgnore(
+  sqlite3 *db, sqlite3_context *context, AddStageAllCtx *p, int i,
+  int *pIgnored
+){
+  char *zErr = 0;
+  int rc = doltliteCheckIgnoreAt(db, p->aWorking[i].zName, pIgnored,
+                                p->pIgnoreCat, &p->pIgnore, &zErr);
+  if( rc==SQLITE_CONSTRAINT ){
+    if( addWorkingTableUnchanged(p, &p->aWorking[i]) ){
+      rc = SQLITE_OK;
+    }else{
+      sqlite3_result_error(context, zErr ? zErr : "dolt_ignore conflict", -1);
+    }
+  }else if( rc!=SQLITE_OK ){
+    sqlite3_result_error_code(context, rc);
+  }
+  sqlite3_free(zErr);
+  return rc;
+}
+
 static int addClassifyStageAllMasks(
   sqlite3 *db, sqlite3_context *context, AddStageAllCtx *p
 ){
@@ -566634,8 +566691,7 @@ static int addClassifyStageAllMasks(
         /* Shadow tables follow their parent virtual table's ignore status. */
         ignored = !p->aUseWorkVtab[vtabIdx];
       }else{
-        rc = doltliteCheckIgnoreContextAt(db, context, zName, &ignored,
-                                          p->pIgnoreCat, &p->pIgnore);
+        rc = addCheckWorkingIgnore(db, context, p, k, &ignored);
         if( rc!=SQLITE_OK ) return rc;
       }
     }
@@ -566681,13 +566737,15 @@ static int addClassifyStageAllMasks(
     }else{
       struct TableEntry *pWorking = addNameIndexFind(&p->workingIdx, zName);
       if( !pWorking ){
-        rc = doltliteCheckIgnoreContextAt(db, context, zName, &ignored,
-                                          p->pIgnoreCat, &p->pIgnore);
-        if( rc!=SQLITE_OK ) return rc;
         rc = doltliteCatalogRenameMate(db, p->aHead, p->nHead,
             p->aStaged, p->nStaged, p->aWorking, p->nWorking,
             &p->aStaged[k], 1, &pWorking);
         if( rc!=SQLITE_OK ) return rc;
+        if( !pWorking ){
+          rc = doltliteCheckIgnoreContextAt(db, context, zName, &ignored,
+                                            p->pIgnoreCat, &p->pIgnore);
+          if( rc!=SQLITE_OK ) return rc;
+        }
       }
       if( pWorking ){
         ignored = !p->aUseWorking[pWorking - p->aWorking];
@@ -632281,20 +632339,33 @@ static int doltliteIgnoreSetCheck(
   return rc;
 }
 
+int doltliteCheckIgnoreAt(
+  sqlite3 *db,
+  const char *zName,
+  int *pIgnored,
+  const ProllyHash *pCatalog,
+  DoltliteIgnoreSet **ppSet,
+  char **pzErr
+){
+  DoltliteIgnoreSet *pOwn = 0;
+  int rc = SQLITE_OK;
+  *pIgnored = 0;
+  if( !ppSet ) ppSet = &pOwn;
+  if( !*ppSet ) rc = doltliteIgnoreSetLoad(db, pCatalog, ppSet, pzErr);
+  if( rc==SQLITE_OK ){
+    rc = doltliteIgnoreSetCheck(*ppSet, zName, pIgnored, pzErr);
+  }
+  doltliteIgnoreSetFree(pOwn);
+  return rc;
+}
+
 int doltliteCheckIgnore(
   sqlite3 *db,
   const char *zTable,
   int *pIgnored,
   char **pzErr
 ){
-  DoltliteIgnoreSet *pSet = 0;
-  int rc;
-  *pIgnored = 0;
-  rc = doltliteIgnoreSetLoad(db, 0, &pSet, pzErr);
-  if( rc!=SQLITE_OK ) return rc;
-  rc = doltliteIgnoreSetCheck(pSet, zTable, pIgnored, pzErr);
-  doltliteIgnoreSetFree(pSet);
-  return rc;
+  return doltliteCheckIgnoreAt(db, zTable, pIgnored, 0, 0, pzErr);
 }
 
 typedef struct DoltliteLazyVtab DoltliteLazyVtab;
@@ -632525,16 +632596,8 @@ int doltliteCheckIgnoreContextAt(
   const ProllyHash *pCatalog,
   DoltliteIgnoreSet **ppSet
 ){
-  DoltliteIgnoreSet *pOwn = 0;
   char *zIgnErr = 0;
-  int rc = SQLITE_OK;
-  *pIgnored = 0;
-  if( !ppSet ) ppSet = &pOwn;
-  if( !*ppSet ) rc = doltliteIgnoreSetLoad(db, pCatalog, ppSet, &zIgnErr);
-  if( rc==SQLITE_OK ){
-    rc = doltliteIgnoreSetCheck(*ppSet, zName, pIgnored, &zIgnErr);
-  }
-  doltliteIgnoreSetFree(pOwn);
+  int rc = doltliteCheckIgnoreAt(db, zName, pIgnored, pCatalog, ppSet, &zIgnErr);
   if( rc==SQLITE_CONSTRAINT ){
     if( zIgnErr ){
       sqlite3_result_error(context, zIgnErr, -1);
