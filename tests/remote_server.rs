@@ -380,8 +380,8 @@ struct SlowGcsProxy {
     client_returned: Arc<AtomicUsize>,
     bytes_after_client_return: Arc<AtomicUsize>,
     media_uploads: Arc<AtomicUsize>,
-    completed_media_uploads: Arc<AtomicUsize>,
-    slow_next_media_upload: Arc<AtomicUsize>,
+    completed_slow_block_uploads_after_client_return: Arc<AtomicUsize>,
+    slow_next_block_upload: Arc<AtomicUsize>,
     failure: Arc<Mutex<Option<String>>>,
     thread: Option<thread::JoinHandle<()>>,
 }
@@ -409,16 +409,17 @@ impl SlowGcsProxy {
         let client_returned = Arc::new(AtomicUsize::new(0));
         let bytes_after_client_return = Arc::new(AtomicUsize::new(0));
         let media_uploads = Arc::new(AtomicUsize::new(0));
-        let completed_media_uploads = Arc::new(AtomicUsize::new(0));
-        let slow_next_media_upload = Arc::new(AtomicUsize::new(0));
+        let completed_slow_block_uploads_after_client_return = Arc::new(AtomicUsize::new(0));
+        let slow_next_block_upload = Arc::new(AtomicUsize::new(0));
         let failure = Arc::new(Mutex::new(None));
 
         let thread_stopped = Arc::clone(&stopped);
         let thread_client_returned = Arc::clone(&client_returned);
         let thread_bytes_after_return = Arc::clone(&bytes_after_client_return);
         let thread_media_uploads = Arc::clone(&media_uploads);
-        let thread_completed_uploads = Arc::clone(&completed_media_uploads);
-        let thread_slow_next = Arc::clone(&slow_next_media_upload);
+        let thread_completed_slow_blocks =
+            Arc::clone(&completed_slow_block_uploads_after_client_return);
+        let thread_slow_next_block = Arc::clone(&slow_next_block_upload);
         let thread_failure = Arc::clone(&failure);
         let join = thread::spawn(move || {
             while thread_stopped.load(Ordering::Acquire) == 0 {
@@ -454,8 +455,8 @@ impl SlowGcsProxy {
                     &thread_client_returned,
                     &thread_bytes_after_return,
                     &thread_media_uploads,
-                    &thread_completed_uploads,
-                    &thread_slow_next,
+                    &thread_completed_slow_blocks,
+                    &thread_slow_next_block,
                 );
                 if let Err(error) = result {
                     if let Ok(mut failure) = thread_failure.lock() {
@@ -473,15 +474,15 @@ impl SlowGcsProxy {
             client_returned,
             bytes_after_client_return,
             media_uploads,
-            completed_media_uploads,
-            slow_next_media_upload,
+            completed_slow_block_uploads_after_client_return,
+            slow_next_block_upload,
             failure,
             thread: Some(join),
         }
     }
 
-    fn arm_slow_media_upload(&self) {
-        self.slow_next_media_upload.store(1, Ordering::Release);
+    fn arm_slow_block_upload(&self) {
+        self.slow_next_block_upload.store(1, Ordering::Release);
     }
 
     fn mark_client_returned(&self) {
@@ -496,8 +497,9 @@ impl SlowGcsProxy {
         self.media_uploads.load(Ordering::Acquire)
     }
 
-    fn completed_media_uploads(&self) -> usize {
-        self.completed_media_uploads.load(Ordering::Acquire)
+    fn completed_slow_block_uploads_after_client_return(&self) -> usize {
+        self.completed_slow_block_uploads_after_client_return
+            .load(Ordering::Acquire)
     }
 
     fn failure(&self) -> Option<String> {
@@ -526,8 +528,8 @@ fn relay_gcs_request(
     client_returned: &AtomicUsize,
     bytes_after_client_return: &AtomicUsize,
     media_uploads: &AtomicUsize,
-    completed_media_uploads: &AtomicUsize,
-    slow_next_media_upload: &AtomicUsize,
+    completed_slow_block_uploads_after_client_return: &AtomicUsize,
+    slow_next_block_upload: &AtomicUsize,
 ) -> std::io::Result<()> {
     client.set_read_timeout(Some(Duration::from_secs(30)))?;
     client.set_write_timeout(Some(Duration::from_secs(30)))?;
@@ -630,7 +632,17 @@ fn relay_gcs_request(
     }
 
     let media_upload = target.contains("uploadType=media");
-    let slow_upload = media_upload && slow_next_media_upload.swap(0, Ordering::AcqRel) != 0;
+    let object_name = target
+        .split_once('?')
+        .and_then(|(_, query)| query.split('&').find_map(|part| part.strip_prefix("name=")));
+    let is_block_upload = object_name.is_some_and(|name| {
+        let decoded_name = name.replace("%2F", "/").replace("%2f", "/");
+        decoded_name
+            .split('/')
+            .any(|component| component == "blocks")
+    });
+    let slow_upload =
+        media_upload && is_block_upload && slow_next_block_upload.swap(0, Ordering::AcqRel) != 0;
     let mut slow_chunks_left = if slow_upload { 12 } else { 0 };
     if media_upload {
         media_uploads.fetch_add(1, Ordering::AcqRel);
@@ -672,8 +684,8 @@ fn relay_gcs_request(
     if !response.is_empty() {
         let _ = client.write_all(&response);
     }
-    if media_upload {
-        completed_media_uploads.fetch_add(1, Ordering::AcqRel);
+    if slow_upload && client_returned.load(Ordering::Acquire) != 0 {
+        completed_slow_block_uploads_after_client_return.fetch_add(1, Ordering::AcqRel);
     }
     Ok(())
 }
@@ -3260,7 +3272,7 @@ fn uri_session_push_can_outlive_loopback_response_idle_timeout() {
             |row| row.get(0),
         )
         .expect("add the GCS-backed session server as a remote");
-    storage_proxy.arm_slow_media_upload();
+    storage_proxy.arm_slow_block_upload();
     let push =
         source.query_row::<i64, _, _>("SELECT dolt_push('origin', 'main')", [], |row| row.get(0));
     storage_proxy.mark_client_returned();
@@ -3283,7 +3295,10 @@ fn uri_session_push_can_outlive_loopback_response_idle_timeout() {
     );
 
     let deadline = Instant::now() + CLIENT_ERROR_WAIT;
-    while storage_proxy.bytes_after_client_return() == 0 && Instant::now() < deadline {
+    while (storage_proxy.bytes_after_client_return() == 0
+        || storage_proxy.completed_slow_block_uploads_after_client_return() == 0)
+        && Instant::now() < deadline
+    {
         thread::sleep(Duration::from_millis(10));
     }
     assert!(
@@ -3292,8 +3307,8 @@ fn uri_session_push_can_outlive_loopback_response_idle_timeout() {
         storage_proxy.media_uploads()
     );
     assert!(
-        storage_proxy.completed_media_uploads() > 0,
-        "the storage proxy should complete at least one GCS media upload after the client error"
+        storage_proxy.completed_slow_block_uploads_after_client_return() > 0,
+        "the storage proxy should finish the delayed immutable block upload after the client error"
     );
     assert!(
         storage_proxy.failure().is_none(),
@@ -3332,7 +3347,7 @@ fn uri_session_push_can_outlive_loopback_response_idle_timeout() {
         )
         .expect("restore the generated no-idle-timeout URL");
     let uploads_before_retry = storage_proxy.media_uploads();
-    storage_proxy.arm_slow_media_upload();
+    storage_proxy.arm_slow_block_upload();
     let retry_started = Instant::now();
     let _: i64 = source
         .query_row("SELECT dolt_push('origin', 'main')", [], |row| row.get(0))
