@@ -1,0 +1,248 @@
+diff --git a/bcv_int.h b/bcv_int.h
+index 3d567c1..8d095b5 100644
+--- a/bcv_int.h
++++ b/bcv_int.h
+@@ -614,6 +614,15 @@ int bcvDispatchFetchWithCause(
+   void (*x)(void*, int rc, int eCause, char *zETag,
+       const u8*, int, const u8*, int)
+ );
++int bcvDispatchFetchFixedWithCause(
++  BcvDispatch *p,
++  BcvContainer *pCont,
++  const char *zFile,
++  int nExpectedBody,
++  void *pApp,
++  void (*x)(void*, int rc, int eCause, char *zETag,
++      const u8*, int, const u8*, int)
++);
+ int bcvDispatchFetchMax(
+   BcvDispatch *p,
+   BcvContainer *pCont,
+diff --git a/bcvmodule.c b/bcvmodule.c
+index e25d6bd..051be57 100644
+--- a/bcvmodule.c
++++ b/bcvmodule.c
+@@ -1533,11 +1533,14 @@ static void bcvGoogleJsonFetchCb(
+   void *pApp
+ ){
+   const char *zStatus = 0;
++  const char *zIntegrityError =
++      "missing, malformed, or mismatched Google JSON CRC32C";
+   const char *zETag;
+   const u8 *aBody;
+   const u8 *aHdrs;
+   int nBody;
+   int nHdrs;
++  int nExpectedBody;
+   int rc = sqlite3_bcv_request_status(pReq, &zStatus);
+   if( rc!=SQLITE_OK ){
+     /* Preserve HTTP_PRECONDITION_FAILED (GCS 304) for conditional download
+@@ -1546,12 +1549,19 @@ static void bcvGoogleJsonFetchCb(
+     return;
+   }
+   aBody = sqlite3_bcv_request_body(pReq, &nBody);
+-  rc = bcvGoogleJsonVerifyCrc32c(
+-      aBody, nBody, sqlite3_bcv_request_header(pReq, "x-goog-hash")
+-  );
++  nExpectedBody = sqlite3_bcv_request_expected_body_size(pReq);
++  if( nExpectedBody>0 && nBody!=nExpectedBody ){
++    rc = SQLITE_CORRUPT;
++    zIntegrityError = "invalid Google JSON block size";
++  }else{
++    rc = bcvGoogleJsonVerifyCrc32c(
++        aBody, nBody, sqlite3_bcv_request_header(pReq, "x-goog-hash")
++    );
++  }
+   if( rc!=SQLITE_OK ){
+-    sqlite3_bcv_job_error(pCtx, rc,
+-        "missing, malformed, or mismatched Google JSON CRC32C");
++    if( rc!=SQLITE_CORRUPT || !sqlite3_bcv_request_retry(pReq) ){
++      sqlite3_bcv_job_error(pCtx, rc, zIntegrityError);
++    }
+     return;
+   }
+   sqlite3_bcv_job_result(pCtx, aBody, nBody);
+diff --git a/bcvmodule.h b/bcvmodule.h
+index 88b5cb4..28cc1fe 100644
+--- a/bcvmodule.h
++++ b/bcvmodule.h
+@@ -199,6 +199,14 @@ void sqlite3_bcv_request_set_body(
+ */
+ int sqlite3_bcv_request_status(sqlite3_bcv_request*, const char **pzStatus);
+ 
++/* Request a bounded GET retry for a successful response rejected by the
++** provider callback. Returns non-zero when the existing retry budget allows. */
++int sqlite3_bcv_request_retry(sqlite3_bcv_request*);
++
++/* Return the exact response body size required by this fetch, or zero when
++** the caller accepts a variable-length response. */
++int sqlite3_bcv_request_expected_body_size(sqlite3_bcv_request*);
++
+ /*
+ ** This function may be called on a request handle within its HTTP(S) 
+ ** reply callback to extract an HTTP(S) header from the reply. Parameter
+diff --git a/bcvutil.c b/bcvutil.c
+index 25fac98..1422094 100644
+--- a/bcvutil.c
++++ b/bcvutil.c
+@@ -145,6 +145,7 @@ struct sqlite3_bcv_job {
+   int eType;                      /* Type of job (BCV_DISPATCH_XXX value) */
+   int nMaxBody;                   /* Maximum response body size, or -1 */
+   int nMaxHdrs;                   /* Maximum response header bytes, or -1 */
++  int nExpectedBody;              /* Exact response body size, or 0 */
+   int bLogEtag;                   /* True to log eTag of http replies */
+   char *zLogmsg;                  /* Logging caption */
+   const char *zClientId;          /* Logging client name */
+@@ -193,6 +194,8 @@ struct sqlite3_bcv_request {
+   BcvDispatchJob *pJob;           /* Job that owns this request */
+   int eMethod;                    /* SQLITE_BCV_METHOD_GET/PUT/POST/DELETE */
+   int nRetry;                     /* # of times request has already failed */
++  int bCallbackRetry;             /* Callback rejected a successful response */
++  int iCallbackRetryDelay;        /* Existing backoff delay for callback retry */
+   int bBearerAuth;                /* Request uses refreshable Bearer auth */
+   int bSkipAuthRefresh;           /* Unauthorized callback just returned a token */
+   int nAuthRetry;                 /* Number of 401/403 retries */
+@@ -5306,6 +5309,10 @@ int sqlite3_bcv_request_status(
+   return (int)httpcode;
+ }
+ 
++int sqlite3_bcv_request_expected_body_size(sqlite3_bcv_request *pReq){
++  return pReq ? pReq->pJob->nExpectedBody : 0;
++}
++
+ const char *bcvRequestHeader(
+   const u8 *aHdrs,
+   int nHdrs,
+@@ -6333,6 +6340,17 @@ int bcvDispatchShouldRetry(BcvDispatchReq *pReq, int *piMs){
+   return bcvDispatchRetry(eStatus, nSecond, pReq->nRetry, piMs);
+ }
+ 
++/* Request a bounded retry for a successful response rejected by validation.
++** The provider callback handles the terminal error when this returns false. */
++int sqlite3_bcv_request_retry(sqlite3_bcv_request *pReq){
++  int iDelay = 0;
++  if( pReq==0 || pReq->eMethod!=SQLITE_BCV_METHOD_GET ) return 0;
++  if( !bcvDispatchRetry(SQLITE_ERROR, 0, pReq->nRetry, &iDelay) ) return 0;
++  pReq->bCallbackRetry = 1;
++  pReq->iCallbackRetryDelay = iDelay;
++  return 1;
++}
++
+ /*
+ ** Invoke function bcvDispatchRetry with parameters derived from the
+ ** BcvDispatchReq object passed as the only argument. If bcvDispatchRetry()
+@@ -6463,14 +6481,21 @@ int bcvDispatchRun(BcvDispatch *p, struct curl_waitfd *aFd, int nFd, int ms){
+              && (eStatus==HTTP_UNAUTHORIZED || eStatus==HTTP_AUTH_ERROR)) ){
+       bRetry = bcvDispatchShouldRetry(pReq, &iDelay);
+     }
+-    bcvDispatchLogReply(p, pReq, bRetry, iDelay);
+-
+     /* Either retry the request (bRetry!=0), or else issue the callback to
+     ** indicate that the request has finished.  */
++    if( !bRetry ){
++      pReq->xCallback(pReq->pJob, pReq, pReq->pApp);
++      if( pReq->bCallbackRetry ){
++        bRetry = 1;
++        iDelay = pReq->iCallbackRetryDelay;
++        pReq->bCallbackRetry = 0;
++        pReq->iCallbackRetryDelay = 0;
++      }
++    }
++    bcvDispatchLogReply(p, pReq, bRetry, iDelay);
+     if( bRetry ){
+       bcvDispatchRetryRequest(pReq, iDelay);
+     }else{
+-      pReq->xCallback(pReq->pJob, pReq, pReq->pApp);
+       bcvDispatchReqFree(pReq);
+     }
+ 
+@@ -6560,6 +6585,7 @@ static int bcvDispatchFetchImpl(
+   const void *pMd5,
+   int nMaxBody,
+   int nMaxHdrs,
++  int nExpectedBody,
+   void *pApp,
+   void (*x)(void*, int rc, char *zETag, const u8*, int, const u8*, int),
+   void (*xCause)(void*, int rc, int eCause, char *zETag,
+@@ -6567,11 +6593,14 @@ static int bcvDispatchFetchImpl(
+ ){
+   int rc = SQLITE_OK;
+   BcvDispatchJob *pJob;
+-  if( nMaxBody < -1 || nMaxHdrs < -1 ) return SQLITE_MISUSE;
++  if( nMaxBody < -1 || nMaxHdrs < -1 || nExpectedBody<0 ){
++    return SQLITE_MISUSE;
++  }
+   assert( zETag==0 || pMd5==0 );
+   if( (pJob = bcvDispatchNewJob(p, pCont, BCV_DISPATCH_FETCH, pApp, &rc)) ){
+     pJob->nMaxBody = nMaxBody;
+     pJob->nMaxHdrs = nMaxHdrs;
++    pJob->nExpectedBody = nExpectedBody;
+     int flags = 0;
+     const void *pData = 0;
+     int nData = 0;
+@@ -6614,7 +6643,7 @@ int bcvDispatchFetchMax(
+   void (*x)(void*, int rc, char *zETag, const u8*, int, const u8*, int)
+ ){
+   return bcvDispatchFetchImpl(
+-      p,pCont,zFile,zETag,pMd5,nMaxBody,nMaxHdrs,pApp,x,0
++      p,pCont,zFile,zETag,pMd5,nMaxBody,nMaxHdrs,0,pApp,x,0
+   );
+ }
+ 
+@@ -6631,7 +6660,7 @@ int bcvDispatchFetchMaxWithCause(
+       const u8*, int, const u8*, int)
+ ){
+   return bcvDispatchFetchImpl(
+-      p,pCont,zFile,zETag,pMd5,nMaxBody,nMaxHdrs,pApp,0,x
++      p,pCont,zFile,zETag,pMd5,nMaxBody,nMaxHdrs,0,pApp,0,x
+   );
+ }
+ 
+@@ -6645,7 +6674,7 @@ int bcvDispatchFetch(
+   void (*x)(void*, int rc, char *zETag, const u8*, int, const u8*, int)
+ ){
+   return bcvDispatchFetchImpl(
+-      p,pCont,zFile,zETag,pMd5,-1,-1,pApp,x,0
++      p,pCont,zFile,zETag,pMd5,-1,-1,0,pApp,x,0
+   );
+ }
+ 
+@@ -6660,7 +6689,22 @@ int bcvDispatchFetchWithCause(
+       const u8*, int, const u8*, int)
+ ){
+   return bcvDispatchFetchImpl(
+-      p,pCont,zFile,zETag,pMd5,-1,-1,pApp,0,x
++      p,pCont,zFile,zETag,pMd5,-1,-1,0,pApp,0,x
++  );
++}
++
++int bcvDispatchFetchFixedWithCause(
++  BcvDispatch *p,
++  BcvContainer *pCont,
++  const char *zFile,
++  int nExpectedBody,
++  void *pApp,
++  void (*x)(void*, int rc, int eCause, char *zETag,
++      const u8*, int, const u8*, int)
++){
++  if( nExpectedBody<=0 ) return SQLITE_MISUSE;
++  return bcvDispatchFetchImpl(
++      p,pCont,zFile,0,0,-1,-1,nExpectedBody,pApp,0,x
+   );
+ }
+ 
+diff --git a/blockcachevfs.c b/blockcachevfs.c
+index 2497d1a..0ea4341 100644
+--- a/blockcachevfs.c
++++ b/blockcachevfs.c
+@@ -742,8 +742,8 @@ static int bcvfsFetchBlock(
+       "demand %d of %s", iBlk, zDatabase
+   );
+   if( rc==SQLITE_OK ){
+-    rc = bcvDispatchFetchWithCause(
+-        pDisp,pBcv,aName,0,0,(void*)pFile,bcvfsFetchBlockCb
++    rc = bcvDispatchFetchFixedWithCause(
++        pDisp,pBcv,aName,(int)pFs->c.szBlk,(void*)pFile,bcvfsFetchBlockCb
+     );
+   }
+   if( rc==SQLITE_OK ){

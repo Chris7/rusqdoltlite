@@ -1,26 +1,26 @@
-Subject: [PATCH] Report native Dolt clone transfer progress
-Base: DoltLite master ffa0eafa93ab695f7863703a2cdaaa3fb7663374 with local patches 0001-0009
+Subject: [PATCH] Report native eager clone transfer progress
+Base: DoltLite 8c6837530e472b64bf8610381d45c4283d637695 with patches 0001-0009
 
-Intent:
-- Preserve the existing dolt_clone SQL API and unobserved transfer path.
-- Add an opt-in connection-scoped callback with Started, verified transfer and
-  local reuse counters, Finalizing, and Completed events.
-- During observed sync, count successful source payload transfers and read
-  already-present chunks only from the local destination. Do not add source
-  payload requests for local reuse.
-- Preserve upstream clone refs rollback, durable install, and SQL session
-  recovery behavior. Report Finalizing before refs installation and honor an
-  interrupt there; report Completed only after final refs and working-tree
-  state are sealed.
-- Release the active callback guard on every post-attach return path. Lazy
-  clones reject an active observer because they do not fetch the full graph.
+Add an opt-in connection-scoped callback around eager dolt_clone while
+preserving the native clone and sync path when no observer is registered.
 
+- Report Started, verified transfer and local reuse counters, Finalizing, and
+  Completed events.
+- In observed sync, read already-present chunks from the destination and pass
+  them through hash verification according to the backend that supplied the
+  bytes. Fetch only missing payloads from the source.
+- Preserve native writes, graph traversal, ref installation, rollback, and
+  interruption behavior. Release the active callback guard on every post-attach
+  path, and reject lazy clone while an observer is registered.
+- Report Completed only after eager branch and working-tree finalization.
+
+---
 --- a/doltlite.c
 +++ b/doltlite.c
-@@ -519919,6 +519919,15 @@
+@@ -558120,6 +558120,14 @@
+ typedef void (SQLITE_APICALL *DoltlitePushProgressCallback)(
      void*, int, sqlite3_int64, sqlite3_int64
  );
- 
 +#define DOLTLITE_CLONE_PROGRESS_STARTED 1
 +#define DOLTLITE_CLONE_PROGRESS_PROGRESS 2
 +#define DOLTLITE_CLONE_PROGRESS_FINALIZING 3
@@ -29,31 +29,114 @@ Intent:
 +typedef void (SQLITE_APICALL *DoltliteCloneProgressCallback)(
 +    void*, int, sqlite3_int64, sqlite3_int64, sqlite3_int64, sqlite3_int64
 +);
-+
- typedef struct DoltliteRemote DoltliteRemote;
- struct DoltliteRemote {
-   int (*xGetChunk)(DoltliteRemote*, const ProllyHash*, u8**, int*);
-@@ -519959,6 +519968,14 @@
+ 
+ struct ProllyHashSet;
+ 
+@@ -558176,6 +558184,13 @@
    sqlite3_int64 nPushAcknowledgedChunks;
    sqlite3_int64 nPushAcknowledgedBytes;
    int bPushPutsAckOnFlush;
-+  /* Optional connection-scoped full-clone progress observer. */
-+  sqlite3 *pCloneProgressDb;
++  /* Optional connection-scoped observer for eager clone progress. */
 +  void *pCloneProgressCtx;
 +  DoltliteCloneProgressCallback xCloneProgress;
 +  sqlite3_int64 nCloneDownloadedChunks;
 +  sqlite3_int64 nCloneDownloadedBytes;
 +  sqlite3_int64 nCloneReusedChunks;
 +  sqlite3_int64 nCloneReusedBytes;
+   sqlite3 *db;
    char zMissingChunkError[96];
  };
+@@ -642108,6 +642123,11 @@
+   sqlite3_int64 nChunks,
+   sqlite3_int64 nBytes
+ );
++static int doltliteCloneProgressReportChunk(
++  DoltliteRemote *pRemote,
++  int bReused,
++  int nData
++);
  
-@@ -520070,6 +520087,152 @@
- static int doltlitePushProgressInterrupted(DoltliteRemote *pRemote){
-   return pRemote && pRemote->pPushProgressDb
-       && sqlite3_is_interrupted(pRemote->pPushProgressDb);
-+}
-+
+ static int syncProcessFetchedChunk(
+   DoltliteRemote *pSrc,
+@@ -642245,7 +642265,7 @@
+       int nFetch = 0;
+ 
+       for(i=0; i<nBatch; i++){
+-        if( !pB->aPresent[i] || bResumeScan ){
++        if( !pB->aPresent[i] || bResumeScan || pSrc->xCloneProgress ){
+           pB->aFetch[nFetch] = pB->aBatch[i];
+           pB->aPut[nFetch] = !pB->aPresent[i];
+           nFetch++;
+@@ -642253,7 +642273,64 @@
+       }
+       if( nFetch==0 ) continue;
+ 
+-      if( pSrc->xGetChunks ){
++      if( pSrc->xCloneProgress ){
++        int nRemote = 0;
++        int iRemote = 0;
++        for(i=0; i<nFetch; i++){
++          if( pB->aPut[i] ) pB->aBatch[nRemote++] = pB->aFetch[i];
++        }
++        memset(pB->apData, 0, sizeof(pB->apData[0]) * nRemote);
++        if( nRemote>0 && pSrc->xGetChunks ){
++          rc = pSrc->xGetChunks(
++              pSrc, pB->aBatch, nRemote, pB->apData, pB->anData
++          );
++        }
++        for(i=0; i<nFetch && rc==SQLITE_OK; i++){
++          u8 *pData = 0;
++          int nData = 0;
++          int bBatchData = pB->aPut[i] && pSrc->xGetChunks;
++          if( pB->aPut[i] ){
++            if( bBatchData ){
++              pData = pB->apData[iRemote];
++              nData = pB->anData[iRemote];
++              if( !pData ) rc = syncMissingChunk(pSrc, &pB->aFetch[i]);
++              iRemote++;
++            }else{
++              rc = pSrc->xGetChunk(
++                  pSrc, &pB->aFetch[i], &pData, &nData
++              );
++              if( rc==SQLITE_NOTFOUND ){
++                rc = syncMissingChunk(pSrc, &pB->aFetch[i]);
++              }
++            }
++          }else{
++            rc = pDst->xGetChunk(
++                pDst, &pB->aFetch[i], &pData, &nData
++            );
++            if( rc==SQLITE_NOTFOUND ){
++              rc = syncMissingChunk(pDst, &pB->aFetch[i]);
++            }
++          }
++          if( rc==SQLITE_OK ){
++            rc = syncProcessFetchedChunk(
++                pSrc, pDst, &pB->aFetch[i], pB->aPut[i], pData, nData,
++                &queue, &seen, pLeaves, pPlan, bPlanOnly, pB->aPut[i]
++            );
++          }
++          if( rc==SQLITE_OK ){
++            rc = doltliteCloneProgressReportChunk(
++                pSrc, !pB->aPut[i], nData
++            );
++          }
++          if( !bBatchData ) sqlite3_free(pData);
++        }
++        if( pSrc->xGetChunks ){
++          for(i=0; i<nRemote; i++){
++            sqlite3_free(pB->apData[i]);
++            pB->apData[i] = 0;
++          }
++        }
++      }else if( pSrc->xGetChunks ){
+         memset(pB->apData, 0, sizeof(pB->apData[0]) * nFetch);
+         rc = pSrc->xGetChunks(pSrc, pB->aFetch, nFetch, pB->apData, pB->anData);
+         for(i=0; i<nFetch && rc==SQLITE_OK; i++){
+@@ -642553,6 +642630,146 @@
+   );
+ }
+ 
 +typedef struct DoltliteCloneProgressRegistration DoltliteCloneProgressRegistration;
 +struct DoltliteCloneProgressRegistration {
 +  void *pContext;
@@ -99,6 +182,7 @@ Intent:
 +  void *pContext
 +){
 +  DoltliteCloneProgressRegistration *pRegistration;
++  int rc;
 +  if( !db || !pContext ) return SQLITE_MISUSE;
 +  sqlite3_mutex_enter(db->mutex);
 +  pRegistration = sqlite3_get_clientdata(db, DOLTLITE_CLONE_PROGRESS_CLIENTDATA);
@@ -106,13 +190,11 @@ Intent:
 +    sqlite3_mutex_leave(db->mutex);
 +    return SQLITE_MISUSE;
 +  }
-+  {
-+    int rc = sqlite3_set_clientdata(
-+        db, DOLTLITE_CLONE_PROGRESS_CLIENTDATA, 0, 0
-+    );
-+    sqlite3_mutex_leave(db->mutex);
-+    return rc;
-+  }
++  rc = sqlite3_set_clientdata(
++      db, DOLTLITE_CLONE_PROGRESS_CLIENTDATA, 0, 0
++  );
++  sqlite3_mutex_leave(db->mutex);
++  return rc;
 +}
 +
 +static int doltliteCloneProgressAttach(
@@ -126,7 +208,6 @@ Intent:
 +  if( !pRegistration ) return SQLITE_OK;
 +  if( bLazy || pRegistration->active ) return SQLITE_MISUSE;
 +  pRegistration->active = 1;
-+  pRemote->pCloneProgressDb = db;
 +  pRemote->pCloneProgressCtx = pRegistration->pContext;
 +  pRemote->xCloneProgress = pRegistration->xCallback;
 +  pRemote->nCloneDownloadedChunks = 0;
@@ -157,8 +238,9 @@ Intent:
 +){
 +  if( pRemote && pRemote->xCloneProgress ){
 +    pRemote->xCloneProgress(
-+        pRemote->pCloneProgressCtx, event, count, bytes,
-+        reusedCount, reusedBytes);
++        pRemote->pCloneProgressCtx, event, count, bytes, reusedCount,
++        reusedBytes
++    );
 +  }
 +}
 +
@@ -168,11 +250,6 @@ Intent:
 +  if( pRegistration ){
 +    pRegistration->xCallback(pRegistration->pContext, event, 0, 0, 0, 0);
 +  }
-+}
-+
-+static int doltliteCloneProgressInterrupted(DoltliteRemote *pRemote){
-+  return pRemote && pRemote->pCloneProgressDb
-+      && sqlite3_is_interrupted(pRemote->pCloneProgressDb);
 +}
 +
 +static int doltliteCloneProgressReportChunk(
@@ -197,247 +274,129 @@ Intent:
 +      pRemote, DOLTLITE_CLONE_PROGRESS_PROGRESS,
 +      pRemote->nCloneDownloadedChunks, pRemote->nCloneDownloadedBytes,
 +      pRemote->nCloneReusedChunks, pRemote->nCloneReusedBytes);
-+  return doltliteCloneProgressInterrupted(pRemote) ? SQLITE_INTERRUPT : SQLITE_OK;
- }
- 
- static inline int doltliteRemotePersistRefs(ChunkStore *cs){
-@@ -585838,6 +586001,109 @@
- }
- 
- 
-+/* Observed clone progress walks local chunks too, because their descendants
-+** may still be missing. Source chunks are fetched only when the destination
-+** does not already have them. */
-+static int doltliteSyncChunksWithCloneProgress(
-+  DoltliteRemote *pSrc,
-+  DoltliteRemote *pDst,
-+  ProllyHash *aRoots,
-+  int nRoots
-+){
-+  SyncQueue queue;
-+  ProllyHashSet seen;
-+  SyncBatchBuf *pB = 0;
-+  int aFetchIndex[SYNC_BATCH_SIZE];
-+  int bQueueInit = 0;
-+  int bSeenInit = 0;
-+  int rc;
-+  int i;
-+
-+  memset(&queue, 0, sizeof(queue));
-+  memset(&seen, 0, sizeof(seen));
-+  pB = sqlite3_malloc64(sizeof(*pB));
-+  if( !pB ) return SQLITE_NOMEM;
-+  rc = syncQueueInit(&queue);
-+  if( rc!=SQLITE_OK ) goto clone_sync_done;
-+  bQueueInit = 1;
-+  rc = prollyHashSetInit(&seen, 256);
-+  if( rc!=SQLITE_OK ) goto clone_sync_done;
-+  bSeenInit = 1;
-+  for(i=0; i<nRoots && rc==SQLITE_OK; i++){
-+    if( !prollyHashIsEmpty(&aRoots[i])
-+     && !prollyHashSetContains(&seen, &aRoots[i]) ){
-+      rc = prollyHashSetAdd(&seen, &aRoots[i]);
-+      if( rc==SQLITE_OK ) rc = syncQueuePush(&queue, &aRoots[i]);
-+    }
-+  }
-+
-+  while( rc==SQLITE_OK && syncQueuePending(&queue)>0 ){
-+    int nBatch = 0;
-+    int nFetch = 0;
-+    if( doltliteCloneProgressInterrupted(pSrc) ){
-+      rc = SQLITE_INTERRUPT;
-+      break;
-+    }
-+    while( nBatch<SYNC_BATCH_SIZE
-+        && syncQueuePop(&queue, &pB->aBatch[nBatch]) ){
-+      nBatch++;
-+    }
-+    if( nBatch==0 ) break;
-+    rc = pDst->xHasChunks(pDst, pB->aBatch, nBatch, pB->aPresent);
-+    if( rc!=SQLITE_OK ) break;
-+    for(i=0; i<nBatch; i++){
-+      if( !pB->aPresent[i] ){
-+        pB->aFetch[nFetch] = pB->aBatch[i];
-+        aFetchIndex[i] = nFetch++;
-+      }else{
-+        aFetchIndex[i] = -1;
-+      }
-+    }
-+    if( nFetch>0 && pSrc->xGetChunks ){
-+      memset(pB->apData, 0, sizeof(pB->apData[0])*nFetch);
-+      rc = pSrc->xGetChunks(pSrc,pB->aFetch,nFetch,pB->apData,pB->anData);
-+    }
-+    for(i=0; i<nBatch && rc==SQLITE_OK; i++){
-+      ProllyHash *pHash = &pB->aBatch[i];
-+      u8 *pOwnedData = 0;
-+      const u8 *pData = 0;
-+      int nData = 0;
-+      int bReused = pB->aPresent[i] ? 1 : 0;
-+      if( bReused ){
-+        rc = pDst->xGetChunk(pDst, pHash, &pOwnedData, &nData);
-+        pData = pOwnedData;
-+      }else if( pSrc->xGetChunks ){
-+        pData = pB->apData[aFetchIndex[i]];
-+        nData = pB->anData[aFetchIndex[i]];
-+        if( !pData ) rc = SQLITE_NOTFOUND;
-+      }else{
-+        rc = pSrc->xGetChunk(pSrc, pHash, &pOwnedData, &nData);
-+        pData = pOwnedData;
-+      }
-+      if( rc==SQLITE_OK ) rc = syncVerifyFetchedChunk(pHash, pData, nData);
-+      if( rc==SQLITE_OK && !bReused ){
-+        rc = pDst->xPutChunk(pDst, pHash, pData, nData);
-+      }
-+      if( rc==SQLITE_OK ) rc = syncEnqueueChildren(pData, nData, &queue, &seen);
-+      if( rc==SQLITE_OK ){
-+        rc = doltliteCloneProgressReportChunk(pSrc, bReused, nData);
-+      }
-+      sqlite3_free(pOwnedData);
-+    }
-+    if( pSrc->xGetChunks ){
-+      for(i=0; i<nFetch; i++){
-+        sqlite3_free(pB->apData[i]);
-+        pB->apData[i] = 0;
-+      }
-+    }
-+  }
-+clone_sync_done:
-+  if( bSeenInit ) prollyHashSetFree(&seen);
-+  if( bQueueInit ) syncQueueFree(&queue);
-+  sqlite3_free(pB);
-+  return rc;
++  return doltliteProgressInterrupted(pRemote) ? SQLITE_INTERRUPT : SQLITE_OK;
 +}
 +
- /* FsRemote and LocalAsRemote both start with the vtable then ChunkStore*,
- ** so chunk/refs reads can use one cast. */
- typedef struct RemoteStoreHdr RemoteStoreHdr;
-@@ -588363,6 +588629,11 @@
+ void doltliteRemoteInstalled(DoltliteRemote *p){
+   if( p->db ) doltliteVcCommandInstalled(p->db);
+ }
+@@ -644891,6 +645108,12 @@
    if( pbMissingBranch ) *pbMissingBranch = 0;
    if( pbOccupied ) *pbOccupied = 0;
    if( !zUrl ) return SQLITE_MISUSE;
 +  if( pRemote->xCloneProgress ){
 +    doltliteCloneProgressReport(
 +        pRemote, DOLTLITE_CLONE_PROGRESS_STARTED, 0, 0, 0, 0);
-+    if( doltliteCloneProgressInterrupted(pRemote) ) return SQLITE_INTERRUPT;
++    if( doltliteProgressInterrupted(pRemote) ) return SQLITE_INTERRUPT;
 +  }
- 
-   doltliteTestRunBeforeCloneRefsHook();
-   clonePauseBeforeRefs();
-@@ -588383,7 +588654,10 @@
-       return SQLITE_NOMEM;
-     }
- 
--    rc = doltliteSyncChunks(pRemote, pLocalDst, aRoots, nRoots);
-+    rc = pRemote->xCloneProgress
-+        ? doltliteSyncChunksWithCloneProgress(
-+              pRemote, pLocalDst, aRoots, nRoots)
-+        : doltliteSyncChunks(pRemote, pLocalDst, aRoots, nRoots);
- 
-     if( rc==SQLITE_OK ) rc = pLocalDst->xCommit(pLocalDst);
-     pLocalDst->xClose(pLocalDst);
-@@ -588428,6 +588702,15 @@
-   sqlite3_free(aRoots);
-   aRoots = 0;
-   if( rc!=SQLITE_OK ) goto clone_restore_refs;
 +
+   doltliteTestRunBeforeCloneRefsHook();
+   (void)remoteWaitForPauseFile("DOLTLITE_PAUSE_BEFORE_CLONE_REFS", 0, 0, 0);
+   rc = pRemote->xGetRefs(pRemote, &pRemoteRefs, &nRemoteRefs);
+@@ -644954,6 +645177,15 @@
+   }
+   if( rc!=SQLITE_OK ) goto clone_done;
+ 
 +  if( pRemote->xCloneProgress ){
 +    doltliteCloneProgressReport(
 +        pRemote, DOLTLITE_CLONE_PROGRESS_FINALIZING, 0, 0, 0, 0);
-+    if( doltliteCloneProgressInterrupted(pRemote) ){
++    if( doltliteProgressInterrupted(pRemote) ){
 +      rc = SQLITE_INTERRUPT;
-+      goto clone_restore_refs;
++      goto clone_done;
 +    }
 +  }
- 
-   if( refsData && nRefsData > 0 ){
-     csDetachSavedRefsState(pLocal, &savedRefs);
-@@ -590618,6 +590901,7 @@
-   int bLazy = 0;
-   int bSingle = 0;
-   int dirty = 0;
++
+   /* Hold the store lock across validate+install+commit. Re-walk roots under
+   ** the gc lock; BUSY_SNAPSHOT so a retry re-syncs. */
+   rc = localLockWithBusy(pRemote, pLocal);
+@@ -646178,8 +646410,10 @@
+   const char *zUrl = 0;
+   char *zUrlOwned = 0;
+   const char *zArgErr = 0;
 +  void *pCloneProgressCtx = 0;
+   DoltliteTxnState savedState;
+   int bEnabledOrigin = 0;
++  int bCloneProgressActive = 0;
+   int dirty = 0;
    int branchMissing = 0;
    int occupied = 0;
-   int rc;
-@@ -590762,6 +591046,19 @@
-       return;
+@@ -646226,6 +646460,17 @@
      }
+     bEnabledOrigin = !wasOriginEnabled;
    }
-+
-+  rc = doltliteCloneProgressAttach(db, pRemote, bLazy);
++  rc = doltliteCloneProgressAttach(db, pRemote, opts.bLazy);
 +  if( rc!=SQLITE_OK ){
-+    pRemote->xClose(pRemote);
-+    sqlite3_free(zRemoteOwned);
-+    sqlite3_free(zUrlOwned);
-+    remoteSqlRestoreAndReport(
-+        ctx, db, cs, &savedState, rc,
-+        bLazy ? "clone progress does not support lazy clone"
-+              : "clone progress is already active on this connection");
-+    return;
++    zArgErr = opts.bLazy
++        ? "clone progress does not support lazy clone"
++        : "clone progress is already active on this connection";
++    goto clone_pre_fail;
 +  }
-+  if( pRemote->xCloneProgress ) pCloneProgressCtx = pRemote->pCloneProgressCtx;
- 
-   if( bLazy ){
-     rc = doltliteOriginSourceEnable(cs, db, 0);
-@@ -590798,6 +591095,7 @@
-       rc = SQLITE_ERROR;
-     }
-     zOwned = zMsg ? sqlite3_mprintf("%s", zMsg) : 0;
++  if( pRemote->xCloneProgress ){
++    pCloneProgressCtx = pRemote->pCloneProgressCtx;
++    bCloneProgressActive = 1;
++  }
+   branchMissing = 0;
+   occupied = 0;
+   rc = opts.bLazy ? doltliteCloneLazy(cs, pRemote, zUrl, opts.zRevision,
+@@ -646263,6 +646508,7 @@
+     if( occupied ) doltliteInvalidateSessionWorkingState(db);
+     sqlite3_free(zOwned);
+     sqlite3_free(zUrlOwned);
 +    doltliteCloneProgressEnd(db, pCloneProgressCtx);
-     pRemote->xClose(pRemote);
-     /* Keep the post-refresh refs. The saved hash is the pre-clone root, and
-     ** restoring it would publish that over a peer on the next commit. */
-@@ -590822,6 +591120,7 @@
-     Btree *pBtree = sqlite3DbNameToBtree(db, 0);
-     char *zPreparedBranch = 0;
-     if( !pBtree || !sqlite3BtreeIsDoltliteFormat(pBtree) ){
-+      doltliteCloneProgressEnd(db, pCloneProgressCtx);
-       remoteSqlFailAfterCloneCommit(ctx, db, cs, &savedState, SQLITE_ERROR,
-                                     "failed to initialize lazy clone");
-       return;
-@@ -590839,6 +591138,7 @@
-     }
-     sqlite3_free(zPreparedBranch);
-     if( rc!=SQLITE_OK ){
-+      doltliteCloneProgressEnd(db, pCloneProgressCtx);
-       remoteSqlFailAfterCloneCommit(ctx, db, cs, &savedState, rc,
-                                     "failed to initialize lazy clone");
-       return;
-@@ -590863,6 +591163,7 @@
-     if( zDefault ){
-       rc = chunkStoreFindBranch(cs, zDefault, &branchCommit);
-       if( rc!=SQLITE_OK || prollyHashIsEmpty(&branchCommit) ){
-+        doltliteCloneProgressEnd(db, pCloneProgressCtx);
-         remoteSqlFailAfterCloneCommit(
-             ctx, db, cs, &savedState,
-             rc!=SQLITE_OK ? rc : SQLITE_ERROR,
-@@ -590872,6 +591173,7 @@
-       }
-       rc = remoteSqlResetSessionToCommit(db, zDefault, &branchCommit);
-       if( rc!=SQLITE_OK ){
-+        doltliteCloneProgressEnd(db, pCloneProgressCtx);
-         remoteSqlFailAfterCloneCommit(
-             ctx, db, cs, &savedState, rc,
-             "failed to initialize working tree from default branch");
-@@ -590887,6 +591189,7 @@
-         rc = chunkStoreDeleteBranch(cs, aBr[k].zName);
-       }
-       if( rc!=SQLITE_OK ){
-+        doltliteCloneProgressEnd(db, pCloneProgressCtx);
-         remoteSqlFailAfterCloneCommit(ctx, db, cs, &savedState, rc,
-                                       "failed to record default branch");
-         return;
-@@ -590896,10 +591199,13 @@
- 
-   rc = doltliteRemotePersistRefs(cs);
-   if( rc!=SQLITE_OK ){
-+    doltliteCloneProgressEnd(db, pCloneProgressCtx);
-     remoteSqlFailAfterCloneCommit(ctx, db, cs, &savedState, rc, 0);
      return;
    }
-   remoteSqlExpireCurrentStatement(db);
-+  doltliteCloneProgressReportDb(db, DOLTLITE_CLONE_PROGRESS_COMPLETED);
+   pRemote->xClose(pRemote);
+@@ -646271,6 +646517,7 @@
+ 
+   if( opts.bLazy ){
+     cloneFinalizeLazy(ctx, db, cs, &savedState, &opts, bEnabledOrigin);
++    doltliteCloneProgressEnd(db, pCloneProgressCtx);
+     return;
+   }
+   {
+@@ -646279,7 +646526,8 @@
+     memset(&clonedCatHash, 0, sizeof(clonedCatHash));
+     if( clonePrepareEagerBranch(ctx, db, cs, &savedState, opts.zBranchOpt,
+                                 &zDefault, &clonedCatHash)!=SQLITE_OK ){
+-        return;
++      doltliteCloneProgressEnd(db, pCloneProgressCtx);
++      return;
+     }
+     if( zDefault ){
+       rc = chunkStoreSetDefaultBranch(cs, zDefault);
+@@ -646290,19 +646538,25 @@
+       if( rc!=SQLITE_OK ){
+         remoteSqlFailAfterCloneCommit(ctx, db, cs, &savedState, rc,
+                                       "failed to record default branch");
+-            return;
++        doltliteCloneProgressEnd(db, pCloneProgressCtx);
++        return;
+       }
+     }
+     rc = doltliteRemotePersistRefs(cs);
+     if( rc!=SQLITE_OK ){
+       remoteSqlFailAfterCloneCommit(ctx, db, cs, &savedState, rc, 0);
+-        return;
++      doltliteCloneProgressEnd(db, pCloneProgressCtx);
++      return;
+     }
+     if( !prollyHashIsEmpty(&clonedCatHash) ){
+       doltliteAdoptRollbackBaseline(db, &clonedCatHash);
+     }
+     remoteSqlExpireCurrentStatement(db);
+     doltliteTxnStateClear(&savedState);
++    if( bCloneProgressActive ){
++      doltliteCloneProgressReportDb(db, DOLTLITE_CLONE_PROGRESS_COMPLETED);
++    }
++    doltliteCloneProgressEnd(db, pCloneProgressCtx);
+     sqlite3_result_int(ctx, 0);
+   }
+   return;
+@@ -646312,6 +646566,7 @@
+   sqlite3_free(opts.zRemoteOwned);
+   sqlite3_free(zUrlOwned);
+   remoteSqlRestoreAndReport(ctx, db, &savedState, rc, zArgErr);
 +  doltliteCloneProgressEnd(db, pCloneProgressCtx);
-   remoteSqlClearAndSucceed(ctx, &savedState);
  }
  
+ typedef struct RemCur RemCur;

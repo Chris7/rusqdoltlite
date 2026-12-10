@@ -96,6 +96,8 @@ mod build_bundled {
         println!("cargo:rerun-if-changed={lib_name}/{source_file}");
         println!("cargo:rerun-if-changed={lib_name}/remote/doltlite_remotesrv.c");
         println!("cargo:rerun-if-changed={lib_name}/remote/doltlite_remotesrv.h");
+        println!("cargo:rerun-if-changed={lib_name}/remote/doltlite_remotesrv_int.h");
+        println!("cargo:rerun-if-changed={lib_name}/remote/doltlite_remotesrv_http.c");
         println!("cargo:rerun-if-changed={lib_name}/remote/doltlite_tls.c");
         println!("cargo:rerun-if-changed=patches");
         let upstream_source = manifest_dir.join(lib_name).join(source_file);
@@ -107,7 +109,6 @@ mod build_bundled {
         let staged_remote_dir = patched_source
             .parent()
             .expect("should have a parent directory for the patched DoltLite source");
-        let staged_remote_server = staged_remote_dir.join("doltlite_remotesrv.c");
         let staged_remote_tls = staged_remote_dir.join("doltlite_tls.c");
         let staged_mbedtls_net = staged_remote_dir.join("mbedtls/library/net_sockets.c");
         // The native server sidecar provides platform-specific thread and
@@ -116,7 +117,7 @@ mod build_bundled {
             && !env::var("TARGET").is_ok_and(|target| target.starts_with("wasm32"));
         let remote_dir = Path::new(lib_name).join("remote");
         let auth_is_in_amalgamation = if remote_supported {
-            append_remote_server_if_missing(&patched_source, &staged_remote_server)
+            append_remote_server_if_missing(&patched_source, staged_remote_dir)
         } else {
             false
         };
@@ -457,7 +458,7 @@ mod build_bundled {
         }
     }
 
-    fn append_remote_server_if_missing(amalgamation: &Path, server_source: &Path) -> bool {
+    fn append_remote_server_if_missing(amalgamation: &Path, staged_remote_dir: &Path) -> bool {
         let current = std::fs::read_to_string(amalgamation).unwrap_or_else(|error| {
             panic!(
                 "could not inspect DoltLite amalgamation {}: {error}",
@@ -469,12 +470,6 @@ mod build_bundled {
             return auth_is_in_amalgamation;
         }
 
-        let source = std::fs::read_to_string(server_source).unwrap_or_else(|error| {
-            panic!(
-                "could not read DoltLite remote-server source {}: {error}",
-                server_source.display()
-            )
-        });
         let amalgamated_headers = [
             "#include \"sqliteInt.h\"",
             "#include \"chunk_store.h\"",
@@ -482,30 +477,47 @@ mod build_bundled {
             "#include \"doltlite_remote.h\"",
             "#include \"doltlite_commit.h\"",
         ];
-        let mut appended = String::with_capacity(source.len() + 256);
+        let sources = [
+            "doltlite_remotesrv_int.h",
+            "doltlite_remotesrv.c",
+            "doltlite_remotesrv_http.c",
+        ]
+        .map(|name| staged_remote_dir.join(name));
+        let mut appended = String::new();
         appended.push_str(
             "\n/* Cargo-bundled upstream remote server sidecar. */\n\
              #undef DOLTLITE_AUTH_CLIENT_ONLY\n\
              #undef DOLTLITE_TLS_H\n",
         );
-        for line in source.lines() {
-            let trimmed = line.trim();
-            if amalgamated_headers.contains(&trimmed) {
-                continue;
-            }
-            if trimmed == "#include \"doltlite_tls.h\"" {
-                // The sidecar must re-include this header after disabling
-                // DOLTLITE_AUTH_CLIENT_ONLY to expose its server declarations.
-                // DoltLite v0.50.7 also defines doltliteConnOpen inline there,
-                // so give that redundant definition a private name.
-                appended.push_str("#define doltliteConnOpen doltliteBundledServerHeaderConnOpen\n");
+        for source_path in &sources {
+            let source = std::fs::read_to_string(source_path).unwrap_or_else(|error| {
+                panic!(
+                    "could not read DoltLite remote-server source {}: {error}",
+                    source_path.display()
+                )
+            });
+            for line in source.lines() {
+                let trimmed = line.trim();
+                if amalgamated_headers.contains(&trimmed)
+                    || trimmed == "#include \"doltlite_remotesrv_int.h\""
+                {
+                    continue;
+                }
+                if trimmed == "#include \"doltlite_tls.h\"" {
+                    // The sidecar must re-include this header after disabling
+                    // DOLTLITE_AUTH_CLIENT_ONLY to expose its server declarations.
+                    // The client header also defines doltliteConnOpen inline,
+                    // so give that redundant definition a private name.
+                    appended
+                        .push_str("#define doltliteConnOpen doltliteBundledServerHeaderConnOpen\n");
+                    appended.push_str(line);
+                    appended.push('\n');
+                    appended.push_str("#undef doltliteConnOpen\n");
+                    continue;
+                }
                 appended.push_str(line);
                 appended.push('\n');
-                appended.push_str("#undef doltliteConnOpen\n");
-                continue;
             }
-            appended.push_str(line);
-            appended.push('\n');
         }
 
         let mut output = std::fs::OpenOptions::new()
@@ -557,6 +569,7 @@ mod build_bundled {
                 "doltliteConnTimeoutRemaining",
                 "doltliteBundledClientConnTimeoutRemaining",
             )
+            .define("doltliteConnIsStale", "doltliteBundledClientConnIsStale")
             .define("doltliteConnClose", "doltliteBundledClientConnClose")
             .include(staged_remote_dir)
             .include(remote_dir)
@@ -611,6 +624,8 @@ mod build_bundled {
         for sidecar in [
             "doltlite_remotesrv.c",
             "doltlite_remotesrv.h",
+            "doltlite_remotesrv_int.h",
+            "doltlite_remotesrv_http.c",
             "doltlite_tls.c",
             "doltlite_tls.h",
             "doltlite_net.h",

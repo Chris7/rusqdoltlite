@@ -9,8 +9,8 @@ export DOLTLITE_LIB_DIR="$SCRIPT_DIR/doltlite"
 export DOLTLITE_INCLUDE_DIR="$SCRIPT_DIR/doltlite"
 mkdir -p "$TARGET_DIR" "$DOLTLITE_LIB_DIR"
 
-# DoltLite master snapshot pinned on 2026-10-30 so regeneration stays reproducible.
-DOLTLITE_GIT_REF=ffa0eafa93ab695f7863703a2cdaaa3fb7663374
+# DoltLite master snapshot pinned on 2026-12-10 so regeneration stays reproducible.
+DOLTLITE_GIT_REF=8c6837530e472b64bf8610381d45c4283d637695
 
 # Build pristine upstream artifacts from the configured Git ref. RusqDoltLite
 # behavior is maintained separately in patches/ and applied only to Cargo's
@@ -53,10 +53,9 @@ cp "$BUILD_DIR/sqlite3.h" "$DOLTLITE_LIB_DIR/doltlite.h"
 sed 's/#include "sqlite3.h"/#include "doltlite.h"/' \
   "$BUILD_DIR/sqlite3ext.h" > "$DOLTLITE_LIB_DIR/doltliteext.h"
 
-# The single-file amalgamation deliberately omits the credential and TLS
-# implementations used by the HTTP remote client and in-process server. Keep
-# the matching upstream sidecars next to it so the `remote` feature can compile
-# the complete native library without modifying generated doltlite.c.
+# The amalgamation embeds the HTTP remote client, credentials, and client TLS.
+# Cargo still needs the matching server sources, server-side TLS, and crypto
+# dependencies as sidecars for the `remote` feature.
 rm -rf "$DOLTLITE_LIB_DIR/remote"
 mkdir -p "$DOLTLITE_LIB_DIR/remote/ed25519" \
   "$DOLTLITE_LIB_DIR/remote/mbedtls"
@@ -67,6 +66,8 @@ cp "$SOURCE_DIR/src/doltlite_creds.c" \
   "$SOURCE_DIR/src/doltlite_net.h" \
   "$SOURCE_DIR/src/doltlite_remotesrv.c" \
   "$SOURCE_DIR/src/doltlite_remotesrv.h" \
+  "$SOURCE_DIR/src/doltlite_remotesrv_int.h" \
+  "$SOURCE_DIR/src/doltlite_remotesrv_http.c" \
   "$DOLTLITE_LIB_DIR/remote/"
 # Newer credential sources share strict decimal parsing with the amalgamation
 # through this private header. Older tags do not need or provide it.
@@ -86,6 +87,8 @@ mkdir -p "$PATCH_CHECK_DIR/mbedtls/library"
 cp "$DOLTLITE_LIB_DIR/doltlite.c" "$PATCH_CHECK_DIR/doltlite.c"
 cp "$DOLTLITE_LIB_DIR/remote/doltlite_remotesrv.c" \
   "$DOLTLITE_LIB_DIR/remote/doltlite_remotesrv.h" \
+  "$DOLTLITE_LIB_DIR/remote/doltlite_remotesrv_int.h" \
+  "$DOLTLITE_LIB_DIR/remote/doltlite_remotesrv_http.c" \
   "$DOLTLITE_LIB_DIR/remote/doltlite_tls.c" \
   "$DOLTLITE_LIB_DIR/remote/doltlite_tls.h" \
   "$DOLTLITE_LIB_DIR/remote/doltlite_net.h" \

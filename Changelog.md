@@ -2,8 +2,8 @@
 
 - Synced the Rusqlite wrapper with upstream commit `0f491a0e19d7a956031ea4ce354e085680766b28`. This includes callback ownership and soundness fixes, iterator-based statement column APIs, virtual-table value subtype support, serialization error cleanup, and macro/dependency updates.
 - The minimum SQLite version is now 3.45.3. The wrapper and macro crates use Rust 2024 with MSRV 1.88. Callback registration requires mutable connection access and `Send + 'static` callbacks; deprecated `trace` and `profile` APIs were removed. Serialization methods now require mutable connection access, and `ZeroBlob` lengths use `u64`.
-- The latest fork changes include native clone-progress reporting through numbered patch `0010`; upstream SQLite and SQLCipher source updates remain outside this sync.
-- Updated pristine DoltLite to master snapshot `ffa0eafa93ab695f7863703a2cdaaa3fb7663374` (2026-10-30). The update review found upstream now refreshes HTTP inactivity timeouts, while the existing chunked-response and per-URL timeout regressions still require their local behavior.
+- DoltLite patch `0010` adds native clone-progress reporting, `0011` ports the remote server to Windows, and `0012` prevents CBS-owned files from receiving a clean-close marker after manifest publication. Upstream SQLite and SQLCipher source updates remain outside this sync.
+- Updated pristine DoltLite to master snapshot `8c6837530e472b64bf8610381d45c4283d637695` (2026-12-10). Upstream now accepts valid chunked HTTP responses with binary payloads, chunk extensions, and trailers. Local regressions still enforce the 128 MiB response cap and reject malformed chunk extensions.
 
 For version 0.15.0 and above, see [Releases](https://github.com/rusqlite/rusqlite/releases) page.
 

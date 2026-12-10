@@ -113,12 +113,16 @@ jobs:
           PKG_CONFIG: ${{ runner.temp }}/pkg-config-not-installed
           PKG_CONFIG_PATH: ${{ runner.temp }}/pkg-config-not-installed
         run: |
-          cargo test --features 'blockcachevfs remote' --test blockcachevfs_security --verbose
-          binary="$(find "$CARGO_TARGET_DIR/debug/deps" -maxdepth 1 -type f -name 'blockcachevfs_security-*' -executable -print -quit)"
-          if [ -z "$binary" ]; then
+          set -o pipefail
+          binary="$(
+            cargo test --features 'blockcachevfs remote' --test blockcachevfs_security --no-run --message-format=json-render-diagnostics |
+              jq -ser '[.[] | select(.reason == "compiler-artifact" and .target.name == "blockcachevfs_security" and .profile.test) | .executable] | select(length == 1) | .[0]'
+          )"
+          if [ ! -x "$binary" ]; then
             echo "blockcachevfs security integration test binary was not built" >&2
             exit 1
           fi
+          cargo test --features 'blockcachevfs remote' --test blockcachevfs_security --verbose
           linked_libraries="$(ldd "$binary")"
           printf '%s\n' "$linked_libraries"
           if printf '%s\n' "$linked_libraries" | grep -E 'lib(curl|ssl|crypto|z)\.so'; then

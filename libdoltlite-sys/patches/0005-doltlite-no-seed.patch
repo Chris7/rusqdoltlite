@@ -28,23 +28,16 @@ index 2393b15..4a518d1 100644
    db->openFlags = flags;
    assert( SQLITE_OPEN_READONLY  == 0x01 );
    assert( SQLITE_OPEN_READWRITE == 0x02 );
-@@ -491971,7 +491976,8 @@ SQLITE_PRIVATE int sqlite3BtreeOpen(
-   pBt->store.corruptMidStream = poisonAfterOpen;
-   if( hasMainBtree
+@@ -535016,5 +535016,6 @@ SQLITE_PRIVATE int sqlite3BtreeOpen(
     && !p->isDetached
-    && !pBt->store.openPending
+    && !pBt->pStore->openPending
 +   && !db->bSkipDoltSeed
-    && !pBt->store.notADatabase
-    && !pBt->store.corruptMidStream ){
+    && !pBt->pStore->notADatabase
+    && !pBt->pStore->corruptMidStream ){
      ProllyHash seedHash;
-@@ -520830,7 +520836,9 @@ static void doltliteInternalMaterializeDefaultColumnFunc(
- }
- 
- int doltliteMaybeSeedRepo(sqlite3 *db){
+@@ -580467,2 +580467,4 @@ int doltliteMaybeSeedRepo(sqlite3 *db){
 -  ChunkStore *cs = doltliteGetChunkStore(db);
 +  ChunkStore *cs;
 +  if( db->bSkipDoltSeed ) return SQLITE_OK;
 +  cs = doltliteGetChunkStore(db);
    const char *zBranch;
-   ProllyHash emptyParent;
-   ProllyHash emptyCatalog;

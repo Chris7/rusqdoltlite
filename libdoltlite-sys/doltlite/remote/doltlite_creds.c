@@ -39,6 +39,22 @@ static char *dlStrDup(const char *s){
   return z;
 }
 
+static void credsWipe(void *p, size_t n) {
+  volatile unsigned char *vp = (volatile unsigned char *)p;
+  while (n--) *vp++ = 0;
+}
+
+static void credsWipeAndFree(void *p, size_t n) {
+  if (p) {
+    credsWipe(p, n);
+    sqlite3_free(p);
+  }
+}
+
+static void credsWipeAndFreeStr(char *s) {
+  if (s) credsWipeAndFree(s, strlen(s));
+}
+
 struct DoltliteCreds {
   unsigned char seed[DOLTLITE_SEED_LEN];
   unsigned char pub[DOLTLITE_PUBKEY_LEN];
@@ -96,9 +112,13 @@ static const char B64URL_ALPHABET[] =
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
 char *doltliteBase64UrlEncode(const unsigned char *in, size_t inlen) {
-  size_t outlen = ((inlen + 2) / 3) * 4;
-  char *out = (char *)sqlite3_malloc(outlen + 1);
+  size_t outlen;
+  char *out;
   size_t i = 0, o = 0;
+
+  if (inlen > (((size_t)0x7fffffff - 1) / 4) * 3) return NULL;
+  outlen = ((inlen + 2) / 3) * 4;
+  out = (char *)sqlite3_malloc((int)(outlen + 1));
 
   if (!out) return NULL;
   while (i + 3 <= inlen) {
@@ -143,14 +163,29 @@ int doltliteBase64UrlDecode(const char *in, unsigned char **out, size_t *outlen)
   int nbits = 0;
 
   if (inlen % 4 == 1) return 1;
+  if (inlen / 4 > ((size_t)0x7fffffff - 3) / 3) return 1;
   cap = inlen / 4 * 3 + 3;
-  buf = (unsigned char *)sqlite3_malloc(cap ? cap : 1);
+  buf = (unsigned char *)sqlite3_malloc((int)cap);
   if (!buf) return 1;
 
   for (i = 0; i < inlen; i++) {
     char c = in[i];
     int v;
-    if (c == '=') break;
+    if (c == '=') {
+      size_t rem = inlen - i;
+      size_t j;
+      if (inlen % 4 != 0 || (rem != 1 && rem != 2)) {
+        sqlite3_free(buf);
+        return 1;
+      }
+      for (j = i + 1; j < inlen; j++) {
+        if (in[j] != '=') {
+          sqlite3_free(buf);
+          return 1;
+        }
+      }
+      break;
+    }
     v = b64urlVal(c);
     if (v < 0) {
       sqlite3_free(buf);
@@ -162,6 +197,10 @@ int doltliteBase64UrlDecode(const char *in, unsigned char **out, size_t *outlen)
       nbits -= 8;
       buf[o++] = (unsigned char)((acc >> nbits) & 0xff);
     }
+  }
+  if (nbits > 0 && (acc & ((1u << nbits) - 1)) != 0) {
+    sqlite3_free(buf);
+    return 1;
   }
   *out = buf;
   *outlen = o;
@@ -208,20 +247,22 @@ int doltliteCredsGenerate(DoltliteCreds **out) {
   int rc;
   if (randomBytes(seed, sizeof(seed))) return 1;
   rc = doltliteCredsFromSeed(seed, out);
-  memset(seed, 0, sizeof(seed));
+  credsWipe(seed, sizeof(seed));
   return rc;
 }
 
+static char *credsKidFromPub(const unsigned char pub[DOLTLITE_PUBKEY_LEN]) {
+  unsigned char raw[DOLTLITE_KID_RAW_LEN];
+  doltliteSha512_224(pub, DOLTLITE_PUBKEY_LEN, raw);
+  return doltliteBase32Encode(raw, sizeof(raw));
+}
+
 void doltliteCredsFree(DoltliteCreds *c) {
-  if (!c) return;
-  memset(c, 0, sizeof(*c));
-  sqlite3_free(c);
+  credsWipeAndFree(c, sizeof(*c));
 }
 
 char *doltliteCredsKid(const DoltliteCreds *c) {
-  unsigned char raw[DOLTLITE_KID_RAW_LEN];
-  doltliteSha512_224(c->pub, DOLTLITE_PUBKEY_LEN, raw);
-  return doltliteBase32Encode(raw, sizeof(raw));
+  return credsKidFromPub(c->pub);
 }
 
 char *doltliteCredsPubKeyB32(const DoltliteCreds *c) {
@@ -248,29 +289,47 @@ static char *b64urlRaw(const unsigned char *in, size_t len) {
   return s;
 }
 
+static char *credsJoinDot(const char *a, const char *b) {
+  size_t alen = strlen(a), blen = strlen(b), need;
+  char *out;
+  if (alen > (size_t)0x7fffffff - 2 ||
+      blen > (size_t)0x7fffffff - 2 - alen) {
+    return NULL;
+  }
+  need = alen + 1 + blen + 1;
+  out = (char *)sqlite3_malloc((int)need);
+  if (out) snprintf(out, need, "%s.%s", a, b);
+  return out;
+}
+
 int doltliteCredsBearerTokenAt(const DoltliteCreds *c, const char *audience,
                                long iat, char **jwtOut) {
   char *kid = NULL, *header = NULL, *claims = NULL;
   char *h64 = NULL, *c64 = NULL, *sig64 = NULL, *input = NULL, *token = NULL;
   unsigned char sig[DOLTLITE_SIG_LEN];
   int rc = 1;
-  size_t hn, cn, need;
+  size_t kidLen, audLen, hn, cn;
 
-  if( !c || !audience || !audience[0] || !jwtOut ) return 1;
+  if (!c || !jwtOut || !doltliteJwtAudienceValid(audience)) return 1;
   *jwtOut = 0;
 
   kid = doltliteCredsKid(c);
   if (!kid) goto done;
 
-  hn = strlen(kid) + 96;
-  header = (char *)sqlite3_malloc(hn);
+  kidLen = strlen(kid);
+  audLen = strlen(audience);
+  if (kidLen > (size_t)0x7fffffff - 164) goto done;
+  if (audLen > (size_t)0x7fffffff - kidLen - 164) goto done;
+
+  hn = kidLen + 96;
+  header = (char *)sqlite3_malloc((int)hn);
   if (!header) goto done;
   snprintf(header, hn,
            "{\"alg\":\"EdDSA\",\"kid\":\"%s\",\"dolt_token_version\":\"%s\"}",
            kid, JWT_TOKEN_VERSION);
 
-  cn = strlen(kid) + strlen(audience) + 164;
-  claims = (char *)sqlite3_malloc(cn);
+  cn = kidLen + audLen + 164;
+  claims = (char *)sqlite3_malloc((int)cn);
   if (!claims) goto done;
   snprintf(claims, cn,
            "{\"iss\":\"%s\",\"sub\":\"%s%s\",\"aud\":[\"%s\"],\"iat\":%ld,\"exp\":%ld}",
@@ -281,19 +340,15 @@ int doltliteCredsBearerTokenAt(const DoltliteCreds *c, const char *audience,
   c64 = b64urlRaw((const unsigned char *)claims, strlen(claims));
   if (!h64 || !c64) goto done;
 
-  need = strlen(h64) + 1 + strlen(c64) + 1;
-  input = (char *)sqlite3_malloc(need);
+  input = credsJoinDot(h64, c64);
   if (!input) goto done;
-  snprintf(input, need, "%s.%s", h64, c64);
 
   doltliteCredsSign(c, (const unsigned char *)input, strlen(input), sig);
   sig64 = b64urlRaw(sig, sizeof(sig));
   if (!sig64) goto done;
 
-  need = strlen(input) + 1 + strlen(sig64) + 1;
-  token = (char *)sqlite3_malloc(need);
+  token = credsJoinDot(input, sig64);
   if (!token) goto done;
-  snprintf(token, need, "%s.%s", input, sig64);
 
   *jwtOut = token;
   token = NULL;
@@ -330,7 +385,7 @@ char *doltliteCredsToJwk(const DoltliteCreds *c) {
     }
   }
   sqlite3_free(x);
-  sqlite3_free(d);
+  credsWipeAndFreeStr(d);
   return json;
 }
 
@@ -349,79 +404,102 @@ char *doltliteCredsToPublicJwk(const DoltliteCreds *c) {
   return json;
 }
 
-static const char *jsonSkipWs(const char *p){
-  while( p && (*p==' ' || *p=='\t' || *p=='\r' || *p=='\n') ) p++;
-  return p;
-}
-
-static const char *jsonSkipString(const char *p){
-  if( !p || *p!='"' ) return 0;
-  p++;
-  while( *p && *p!='"' ){
-    if( *p=='\\' ){
-      p++;
-      if( !*p ) return 0;
-    }
-    p++;
+static int credsJsonKeyIsD(const char *kstart, const char *kend) {
+  size_t len = (size_t)(kend - kstart);
+  if (len == 1 && kstart[0] == 'd') return 1;
+  if (len == 6 && kstart[0] == '\\' && kstart[1] == 'u' &&
+      kstart[2] == '0' && kstart[3] == '0' && kstart[4] == '6' &&
+      kstart[5] == '4') {
+    return 1;
   }
-  return *p=='"' ? p+1 : 0;
+  return 0;
 }
 
-static const char *jsonSkipValue(const char *p){
-  p = jsonSkipWs(p);
-  if( !p || !*p ) return 0;
-  if( *p=='"' ) return jsonSkipString(p);
-  if( *p=='{' || *p=='[' ){
-    char open = *p;
-    char close = (open=='{') ? '}' : ']';
-    int depth = 1;
-    p++;
-    while( *p && depth ){
-      if( *p=='"' ){
-        p = jsonSkipString(p);
-        if( !p ) return 0;
-        continue;
-      }
-      if( *p==open ) depth++;
-      else if( *p==close ) depth--;
-      p++;
-    }
-    return depth ? 0 : p;
-  }
-  while( *p && *p!=',' && *p!='}' && *p!=']' ) p++;
-  return p;
-}
-
-static const char *credsJsonObjectValue(const char *json, const char *key){
-  const char *p;
-  size_t keylen;
-  if( !json || !key ) return 0;
-  keylen = strlen(key);
-  p = jsonSkipWs(json);
-  if( *p!='{' ) return 0;
-  p++;
-  for(;;){
-    const char *kstart;
-    const char *kend;
-    p = jsonSkipWs(p);
-    if( *p=='}' ) return 0;
-    if( *p!='"' ) return 0;
-    kstart = p+1;
-    p = jsonSkipString(p);
-    if( !p ) return 0;
-    kend = p-1;
-    p = jsonSkipWs(p);
-    if( *p!=':' ) return 0;
-    p = jsonSkipWs(p+1);
-    if( (size_t)(kend-kstart)==keylen && memcmp(kstart, key, keylen)==0 ){
-      return p;
-    }
-    p = jsonSkipValue(p);
-    if( !p ) return 0;
-    p = jsonSkipWs(p);
-    if( *p==',' ){ p++; continue; }
+static int credsJsonValueContainsD(const char *p, const char **pEnd,
+                                   int depth) {
+  p = doltliteJsonSkipWs(p);
+  if (!p || !*p) return 0;
+  if (depth > 32) return 1;
+  if (*p == '"') {
+    p = doltliteJsonSkipString(p);
+    if (!p) return 0;
+    if (pEnd) *pEnd = p;
     return 0;
   }
+  if (*p == '{') {
+    p++;
+    p = doltliteJsonSkipWs(p);
+    if (*p == '}') {
+      if (pEnd) *pEnd = p + 1;
+      return 0;
+    }
+    for (;;) {
+      const char *kstart, *kend, *valEnd = NULL;
+      p = doltliteJsonSkipWs(p);
+      if (*p != '"') return 0;
+      kstart = p + 1;
+      p = doltliteJsonSkipString(p);
+      if (!p) return 0;
+      kend = p - 1;
+      p = doltliteJsonSkipWs(p);
+      if (*p != ':') return 0;
+      p = doltliteJsonSkipWs(p + 1);
+      if (credsJsonKeyIsD(kstart, kend)) return 1;
+      if (credsJsonValueContainsD(p, &valEnd, depth + 1)) return 1;
+      if (!valEnd) return 0;
+      p = doltliteJsonSkipWs(valEnd);
+      if (*p == ',') { p++; continue; }
+      if (*p == '}') {
+        if (pEnd) *pEnd = p + 1;
+        return 0;
+      }
+      return 0;
+    }
+  }
+  if (*p == '[') {
+    p++;
+    p = doltliteJsonSkipWs(p);
+    if (*p == ']') {
+      if (pEnd) *pEnd = p + 1;
+      return 0;
+    }
+    for (;;) {
+      const char *elemEnd = NULL;
+      if (credsJsonValueContainsD(p, &elemEnd, depth + 1)) return 1;
+      if (!elemEnd) return 0;
+      p = doltliteJsonSkipWs(elemEnd);
+      if (*p == ',') { p++; continue; }
+      if (*p == ']') {
+        if (pEnd) *pEnd = p + 1;
+        return 0;
+      }
+      return 0;
+    }
+  }
+  {
+    const char *start = p;
+    while (*p && *p != ',' && *p != '}' && *p != ']') p++;
+    if (p == start) return 0;
+    if (pEnd) *pEnd = p;
+    return 0;
+  }
+}
+
+static int credsJsonHasPrivateKey(const char *json) {
+  const char *p = json;
+  if (!p) return 0;
+  if ((unsigned char)p[0] == 0xEF && (unsigned char)p[1] == 0xBB &&
+      (unsigned char)p[2] == 0xBF) {
+    p += 3;
+  }
+  p = doltliteJsonSkipWs(p);
+  while (p && (*p == '{' || *p == '[')) {
+    const char *end = NULL;
+    if (credsJsonValueContainsD(p, &end, 0)) return 1;
+    if (!end || end == p) break;
+    p = doltliteJsonSkipWs(end);
+  }
+  return 0;
 }
 
 static char *jsonDupQuoted(const char *p){
@@ -431,7 +509,7 @@ static char *jsonDupQuoted(const char *p){
   size_t cap;
   size_t o = 0;
   if( !p || *p!='"' ) return 0;
-  end = jsonSkipString(p);
+  end = doltliteJsonSkipString(p);
   if( !end ) return 0;
   cap = (size_t)(end - p);
   if( cap>(size_t)0x7fffffff ) return 0;
@@ -446,7 +524,7 @@ static char *jsonDupQuoted(const char *p){
 }
 
 static char *jsonFindString(const char *json, const char *key) {
-  return jsonDupQuoted(credsJsonObjectValue(json, key));
+  return jsonDupQuoted(doltliteJsonObjectValue(json, key));
 }
 
 static int jsonParseLong(const char *p, long *out) {
@@ -458,14 +536,14 @@ static int jsonParseLong(const char *p, long *out) {
   if( doltliteParseDecimal(p, end, LONG_MAX, &v)!=DOLTLITE_DECIMAL_OK ){
     return 0;
   }
-  end = jsonSkipWs(end);
+  end = doltliteJsonSkipWs(end);
   if( *end!=',' && *end!='}' ) return 0;
   *out = (long)v;
   return 1;
 }
 
 static int jsonFindLong(const char *json, const char *key, long *out) {
-  return jsonParseLong(credsJsonObjectValue(json, key), out);
+  return jsonParseLong(doltliteJsonObjectValue(json, key), out);
 }
 
 static int jsonFindOptionalLong(
@@ -474,13 +552,13 @@ static int jsonFindOptionalLong(
   long *out,
   int *present
 ) {
-  const char *p = credsJsonObjectValue(json, key);
+  const char *p = doltliteJsonObjectValue(json, key);
   *present = p != 0;
   return !p || jsonParseLong(p, out);
 }
 
 static int jsonAudienceMatches(const char *json, const char *expected){
-  const char *p = credsJsonObjectValue(json, "aud");
+  const char *p = doltliteJsonObjectValue(json, "aud");
   if( !p || !expected || !expected[0] ) return 0;
   if( *p=='"' ){
     char *s = jsonDupQuoted(p);
@@ -492,7 +570,7 @@ static int jsonAudienceMatches(const char *json, const char *expected){
   p++;
   for(;;){
     char *s;
-    p = jsonSkipWs(p);
+    p = doltliteJsonSkipWs(p);
     if( *p==']' ) return 0;
     if( *p!='"' ) return 0;
     s = jsonDupQuoted(p);
@@ -501,24 +579,28 @@ static int jsonAudienceMatches(const char *json, const char *expected){
       return 1;
     }
     sqlite3_free(s);
-    p = jsonSkipString(p);
+    p = doltliteJsonSkipString(p);
     if( !p ) return 0;
-    p = jsonSkipWs(p);
+    p = doltliteJsonSkipWs(p);
     if( *p==',' ){ p++; continue; }
     return 0;
   }
 }
 
 static char *decodeSegZ(const char *seg, size_t seglen) {
-  char *z = (char *)sqlite3_malloc(seglen + 1);
+  char *z;
   unsigned char *raw = NULL;
   size_t rawlen = 0;
   char *s = NULL;
+  if (seglen > (size_t)0x7fffffff - 1) return NULL;
+  z = (char *)sqlite3_malloc((int)(seglen + 1));
   if (!z) return NULL;
   memcpy(z, seg, seglen);
   z[seglen] = '\0';
-  if (doltliteBase64UrlDecode(z, &raw, &rawlen) == 0) {
-    s = (char *)sqlite3_malloc(rawlen + 1);
+  if (doltliteBase64UrlDecode(z, &raw, &rawlen) == 0 &&
+      rawlen <= (size_t)0x7fffffff - 1 &&
+      (rawlen == 0 || memchr(raw, 0, rawlen) == NULL)) {
+    s = (char *)sqlite3_malloc((int)(rawlen + 1));
     if (s) {
       memcpy(s, raw, rawlen);
       s[rawlen] = '\0';
@@ -529,22 +611,46 @@ static char *decodeSegZ(const char *seg, size_t seglen) {
   return s;
 }
 
-int doltliteCredsFromJwk(const char *json, DoltliteCreds **out) {
-  char *dstr = jsonFindString(json, "d");
-  char *xstr = jsonFindString(json, "x");
+static int credsParseJwkPubKey(const char *json, int allowPair,
+                               unsigned char **pRaw, size_t *pRawLen) {
   char *kty = jsonFindString(json, "kty");
   char *crv = jsonFindString(json, "crv");
+  char *xstr = NULL;
+  unsigned char *raw = NULL;
+  size_t rawlen = 0;
+  int rc = 1;
+
+  *pRaw = NULL;
+  *pRawLen = 0;
+  if (!kty || strcmp(kty, "OKP") != 0 ||
+      !crv || strcmp(crv, "Ed25519") != 0) goto done;
+  xstr = jsonFindString(json, "x");
+  if (!xstr || doltliteBase64UrlDecode(xstr, &raw, &rawlen)) goto done;
+  if (rawlen != DOLTLITE_PUBKEY_LEN &&
+      (!allowPair || rawlen != DOLTLITE_PUBKEY_LEN * 2)) goto done;
+  *pRaw = raw;
+  *pRawLen = rawlen;
+  raw = NULL;
+  rc = 0;
+
+done:
+  credsWipeAndFree(raw, rawlen);
+  credsWipeAndFreeStr(xstr);
+  sqlite3_free(kty);
+  sqlite3_free(crv);
+  return rc;
+}
+
+int doltliteCredsFromJwk(const char *json, DoltliteCreds **out) {
+  char *dstr = jsonFindString(json, "d");
   unsigned char *d = NULL, *x = NULL;
   size_t nd = 0, nx = 0;
   DoltliteCreds *c = NULL;
   int rc = 1;
 
   *out = NULL;
-  if (!dstr || !xstr || !kty || !crv || strcmp(kty, "OKP") ||
-      strcmp(crv, "Ed25519")) goto done;
-  if (doltliteBase64UrlDecode(dstr, &d, &nd) ||
-      doltliteBase64UrlDecode(xstr, &x, &nx)) goto done;
-  if (nd != 32 || (nx != 32 && nx != 64)) goto done;
+  if (!dstr || credsParseJwkPubKey(json, 1, &x, &nx)) goto done;
+  if (doltliteBase64UrlDecode(dstr, &d, &nd) || nd != 32) goto done;
   if (doltliteCredsFromSeed(nx == 64 ? x : d, &c)) goto done;
   if (memcmp(c->pub, nx == 64 ? d : x, 32) ||
       (nx == 64 && memcmp(c->pub, x + 32, 32))) goto done;
@@ -554,35 +660,50 @@ int doltliteCredsFromJwk(const char *json, DoltliteCreds **out) {
 
 done:
   doltliteCredsFree(c);
-  if (d) { memset(d, 0, nd); sqlite3_free(d); }
-  if (x) { memset(x, 0, nx); sqlite3_free(x); }
-  sqlite3_free(dstr);
-  sqlite3_free(xstr);
-  sqlite3_free(kty);
-  sqlite3_free(crv);
+  credsWipeAndFree(d, nd);
+  credsWipeAndFree(x, nx);
+  credsWipeAndFreeStr(dstr);
   return rc;
 }
 
-char *doltliteCredsDir(void) {
-  const char *override = getenv("DOLTLITE_CREDS_DIR");
+static int credsResolveDir(const char *dir, char **pOwned,
+                           const char **pEffective) {
+  const char *override;
   const char *home;
-  char *dir;
+  *pOwned = NULL;
+  if (dir) {
+    *pEffective = dir;
+    return 0;
+  }
+  *pEffective = NULL;
+  override = getenv("DOLTLITE_CREDS_DIR");
   if (override && *override) {
-    return dlStrDup(override);
+    *pOwned = dlStrDup(override);
+    if (!*pOwned) return 1;
+    *pEffective = *pOwned;
+    return 0;
   }
   home = getenv("HOME");
 #ifdef _WIN32
   if (!home || !*home) home = getenv("USERPROFILE");
   if (!home || !*home) home = getenv("APPDATA");
 #endif
-  if (!home || !*home) return NULL;
+  if (!home || !*home) return 0;
   {
     size_t n = strlen(home) + strlen("/.doltlite/creds") + 1;
-    dir = (char *)sqlite3_malloc(n);
-    if (!dir) return NULL;
-    snprintf(dir, n, "%s/.doltlite/creds", home);
+    *pOwned = (char *)sqlite3_malloc(n);
+    if (!*pOwned) return 1;
+    snprintf(*pOwned, n, "%s/.doltlite/creds", home);
+    *pEffective = *pOwned;
   }
-  return dir;
+  return 0;
+}
+
+char *doltliteCredsDir(void) {
+  char *owned = NULL;
+  const char *effective = NULL;
+  if (credsResolveDir(NULL, &owned, &effective)) return NULL;
+  return owned;
 }
 
 static int makeDir(const char *path) {
@@ -634,6 +755,17 @@ static int credsKidValid(const char *kid) {
   return kid[nKid] == '\0';
 }
 
+static int credsExtractJwkKid(const char *name, char *kidOut, size_t nOut) {
+  size_t ln = strlen(name);
+  size_t stem;
+  if (ln <= 4 || strcmp(name + ln - 4, ".jwk") != 0) return 0;
+  stem = ln - 4;
+  if (stem >= nOut) return -1;
+  memcpy(kidOut, name, stem);
+  kidOut[stem] = '\0';
+  return credsKidValid(kidOut) ? 1 : -1;
+}
+
 static char *credsFilePath(const char *dir, const char *kid) {
   size_t n;
   char *path;
@@ -659,6 +791,124 @@ static int credsFsyncDir(const char *dir) {
 }
 #endif
 
+/* Read a regular file up to maxBytes into a NUL-terminated buffer allocated
+** with sqlite3_malloc(sz + 1). On Windows, open with full sharing including
+** FILE_SHARE_DELETE so concurrent MoveFileExA replacements do not fail. */
+static int credsReadFile(const char *path, size_t maxBytes, char **pBuf,
+                         size_t *pLen, int *pNotFound) {
+  *pBuf = NULL;
+  *pLen = 0;
+  if (pNotFound) *pNotFound = 0;
+  if (!path || maxBytes > (size_t)0x7fffffff - 1) return 1;
+#ifdef _WIN32
+  {
+    HANDLE h;
+    LARGE_INTEGER fileSize;
+    size_t sz, off = 0;
+    char *buf;
+    h = CreateFileA(path, GENERIC_READ,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+      DWORD err = GetLastError();
+      if (pNotFound &&
+          (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND)) {
+        *pNotFound = 1;
+      }
+      return 1;
+    }
+    if (!GetFileSizeEx(h, &fileSize) || fileSize.QuadPart < 0 ||
+        (uint64_t)fileSize.QuadPart > (uint64_t)maxBytes) {
+      CloseHandle(h);
+      return 1;
+    }
+    sz = (size_t)fileSize.QuadPart;
+    buf = (char *)sqlite3_malloc((int)(sz + 1));
+    if (!buf) {
+      CloseHandle(h);
+      return 1;
+    }
+    while (off < sz) {
+      DWORD chunk = (sz - off) > (size_t)0x7fffffff
+                        ? (DWORD)0x7fffffff
+                        : (DWORD)(sz - off);
+      DWORD got = 0;
+      if (!ReadFile(h, buf + off, chunk, &got, NULL) || got == 0) {
+        credsWipeAndFree(buf, sz + 1);
+        CloseHandle(h);
+        return 1;
+      }
+      off += (size_t)got;
+    }
+    CloseHandle(h);
+    buf[sz] = '\0';
+    *pBuf = buf;
+    *pLen = sz;
+    return 0;
+  }
+#else
+  {
+    FILE *f;
+    struct stat st;
+    long sz;
+    char *buf;
+    f = fopen(path, "rb");
+    if (!f) {
+      if (pNotFound && errno == ENOENT) *pNotFound = 1;
+      return 1;
+    }
+    if (fstat(fileno(f), &st) != 0 || S_ISDIR(st.st_mode)) {
+      fclose(f);
+      return 1;
+    }
+    if (fseek(f, 0, SEEK_END) != 0) {
+      fclose(f);
+      return 1;
+    }
+    sz = ftell(f);
+    if (sz < 0 || (uint64_t)sz > (uint64_t)maxBytes) {
+      fclose(f);
+      return 1;
+    }
+    if (fseek(f, 0, SEEK_SET) != 0) {
+      fclose(f);
+      return 1;
+    }
+    buf = (char *)sqlite3_malloc((int)((size_t)sz + 1));
+    if (!buf) {
+      fclose(f);
+      return 1;
+    }
+    if (sz > 0 && fread(buf, 1, (size_t)sz, f) != (size_t)sz) {
+      credsWipeAndFree(buf, (size_t)sz + 1);
+      fclose(f);
+      return 1;
+    }
+    fclose(f);
+    buf[sz] = '\0';
+    *pBuf = buf;
+    *pLen = (size_t)sz;
+    return 0;
+  }
+#endif
+}
+
+static int credsReadTextFile(const char *path, size_t maxBytes, char **pBuf,
+                             size_t *pLen) {
+  char *buf = NULL;
+  size_t sz = 0;
+  *pBuf = NULL;
+  *pLen = 0;
+  if (credsReadFile(path, maxBytes, &buf, &sz, NULL)) return 1;
+  if (sz > 0 && memchr(buf, 0, sz) != NULL) {
+    credsWipeAndFree(buf, sz + 1);
+    return 1;
+  }
+  *pBuf = buf;
+  *pLen = sz;
+  return 0;
+}
+
 /* Write a temporary file in the same directory, fsync it, and rename it
    over path. A short write removes the temporary file and leaves path
    unchanged. exclusive leaves an existing path untouched. */
@@ -669,8 +919,10 @@ static int credsReplaceDurable(const char *dir, const char *path,
   int committed = 0;
   int rc = 1;
 #ifdef _WIN32
-  FILE *out = NULL;
+  HANDLE h = INVALID_HANDLE_VALUE;
   size_t ntmp;
+  size_t off = 0;
+  int attempt;
   static volatile LONG seq = 0;
 #else
   int fd = -1;
@@ -685,7 +937,11 @@ static int credsReplaceDurable(const char *dir, const char *path,
 #ifdef _WIN32
     if (GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES) return 1;
 #else
+#ifdef O_NOFOLLOW
+    existing = open(path, O_RDONLY | O_NOFOLLOW);
+#else
     existing = open(path, O_RDONLY);
+#endif
     if (existing >= 0) {
       close(existing);
       return 1;
@@ -700,19 +956,33 @@ static int credsReplaceDurable(const char *dir, const char *path,
   if (ntmp > (size_t)0x7fffffff) return 1;
   tmp = (char *)sqlite3_malloc((int)ntmp);
   if (!tmp) return 1;
-  snprintf(tmp, ntmp, "%s.tmp.%lu.%ld", path,
-           (unsigned long)GetCurrentProcessId(),
-           (long)InterlockedIncrement(&seq));
-  out = fopen(tmp, "wb");
-  if (!out) goto done;
+  for (attempt = 0; attempt < 32; attempt++) {
+    snprintf(tmp, ntmp, "%s.tmp.%lu.%ld", path,
+             (unsigned long)GetCurrentProcessId(),
+             (long)InterlockedIncrement(&seq));
+    h = CreateFileA(tmp, GENERIC_WRITE, 0, NULL, CREATE_NEW,
+                    FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h != INVALID_HANDLE_VALUE) break;
+    if (GetLastError() != ERROR_FILE_EXISTS) goto done;
+  }
+  if (h == INVALID_HANDLE_VALUE) goto done;
   created = 1;
-  if (fwrite(data, 1, len, out) != len) goto done;
-  if (fflush(out)) goto done;
-  if (fclose(out) != 0) {
-    out = NULL;
+  while (off < len) {
+    DWORD chunk = (len - off) > (size_t)0x7fffffff
+                      ? (DWORD)0x7fffffff
+                      : (DWORD)(len - off);
+    DWORD wrote = 0;
+    if (!WriteFile(h, data + off, chunk, &wrote, NULL) || wrote == 0) {
+      goto done;
+    }
+    off += (size_t)wrote;
+  }
+  if (!FlushFileBuffers(h)) goto done;
+  if (!CloseHandle(h)) {
+    h = INVALID_HANDLE_VALUE;
     goto done;
   }
-  out = NULL;
+  h = INVALID_HANDLE_VALUE;
   if (exclusive) {
     if (!MoveFileExA(tmp, path, MOVEFILE_WRITE_THROUGH)) goto done;
   } else if (!MoveFileExA(tmp, path,
@@ -759,7 +1029,7 @@ static int credsReplaceDurable(const char *dir, const char *path,
 
 done:
 #ifdef _WIN32
-  if (out) fclose(out);
+  if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
 #else
   if (fd >= 0) close(fd);
 #endif
@@ -776,11 +1046,7 @@ static int credsSaveJwk(const DoltliteCreds *c, const char *dir,
   char *json = NULL;
   int rc = 1;
 
-  if (!dir) {
-    owned = doltliteCredsDir();
-    dir = owned;
-  }
-  if (!dir) goto done;
+  if (credsResolveDir(dir, &owned, &dir) || !dir) goto done;
   if (mkdirp(dir)) goto done;
 
   kid = doltliteCredsKid(c);
@@ -793,7 +1059,7 @@ static int credsSaveJwk(const DoltliteCreds *c, const char *dir,
   rc = 0;
 
 done:
-  sqlite3_free(json);
+  credsWipeAndFreeStr(json);
   sqlite3_free(path);
   sqlite3_free(kid);
   sqlite3_free(owned);
@@ -811,30 +1077,16 @@ int doltliteCredsSavePublic(const DoltliteCreds *c, const char *dir) {
 int doltliteCredsLoad(const char *dir, const char *kid, DoltliteCreds **out) {
   char *owned = NULL;
   char *path = NULL;
-  FILE *f = NULL;
   char *json = NULL;
-  long sz;
+  size_t sz = 0;
   int rc = 1;
 
   *out = NULL;
-  if (!dir) {
-    owned = doltliteCredsDir();
-    dir = owned;
-  }
-  if (!dir) goto done;
+  if (credsResolveDir(dir, &owned, &dir) || !dir) goto done;
   path = credsFilePath(dir, kid);
   if (!path) goto done;
 
-  f = fopen(path, "rb");
-  if (!f) goto done;
-  if (fseek(f, 0, SEEK_END) != 0) goto done;
-  sz = ftell(f);
-  if (sz < 0 || sz > 1 << 20) goto done;
-  if (fseek(f, 0, SEEK_SET) != 0) goto done;
-  json = (char *)sqlite3_malloc((size_t)sz + 1);
-  if (!json) goto done;
-  if (fread(json, 1, (size_t)sz, f) != (size_t)sz) goto done;
-  json[sz] = '\0';
+  if (credsReadTextFile(path, 1 << 20, &json, &sz)) goto done;
 
   rc = doltliteCredsFromJwk(json, out);
   if (!rc) {
@@ -848,11 +1100,7 @@ int doltliteCredsLoad(const char *dir, const char *kid, DoltliteCreds **out) {
   }
 
 done:
-  if (f) fclose(f);
-  if (json) {
-    memset(json, 0, json ? strlen(json) : 0);
-    sqlite3_free(json);
-  }
+  credsWipeAndFree(json, sz + 1);
   sqlite3_free(path);
   sqlite3_free(owned);
   return rc;
@@ -927,11 +1175,7 @@ int doltliteCredsList(const char *dir, char ***out, int *n) {
 
   *out = NULL;
   *n = 0;
-  if (!dir) {
-    owned = doltliteCredsDir();
-    dir = owned;
-  }
-  if (!dir) return 1;
+  if (credsResolveDir(dir, &owned, &dir) || !dir) return 1;
 
   if (dirOpen(&it, dir)) {
     int rc = errno == ENOENT ? 0 : 1;
@@ -939,17 +1183,11 @@ int doltliteCredsList(const char *dir, char ***out, int *n) {
     return rc;
   }
   while ((name = dirNext(&it)) != NULL) {
-    size_t ln = strlen(name);
+    char kidBuf[64];
     char *kid;
-    if (!(ln > 4 && strcmp(name + ln - 4, ".jwk") == 0)) continue;
-    kid = (char *)sqlite3_malloc(ln - 4 + 1);
+    if (credsExtractJwkKid(name, kidBuf, sizeof(kidBuf)) != 1) continue;
+    kid = dlStrDup(kidBuf);
     if (!kid) goto oom;
-    memcpy(kid, name, ln - 4);
-    kid[ln - 4] = '\0';
-    if (!credsKidValid(kid)) {
-      sqlite3_free(kid);
-      continue;
-    }
     if (cnt == cap) {
       int nc = cap ? cap * 2 : 8;
       char **na = (char **)sqlite3_realloc(arr, (size_t)nc * sizeof(char *));
@@ -987,11 +1225,7 @@ static char *credsExistingPath(const char *dir, const char *kid, char **pOwned) 
   char *path;
   *pOwned = NULL;
   if (!kid) return NULL;
-  if (!dir) {
-    *pOwned = doltliteCredsDir();
-    dir = *pOwned;
-  }
-  if (!dir) return NULL;
+  if (credsResolveDir(dir, pOwned, &dir) || !dir) return NULL;
   canonical = credsResolveKid(kid);
   path = canonical ? credsFilePath(dir, canonical) : NULL;
   sqlite3_free(canonical);
@@ -1005,14 +1239,29 @@ static char *credsExistingPath(const char *dir, const char *kid, char **pOwned) 
 int doltliteCredsExists(const char *dir, const char *kid) {
   char *owned = NULL;
   char *path = credsExistingPath(dir, kid, &owned);
+#ifdef _WIN32
+  HANDLE h;
+#else
   FILE *f;
+#endif
   if (!path) return 1;
+#ifdef _WIN32
+  h = CreateFileA(path, GENERIC_READ,
+                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                  NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+  sqlite3_free(path);
+  sqlite3_free(owned);
+  if (h == INVALID_HANDLE_VALUE) return 1;
+  CloseHandle(h);
+  return 0;
+#else
   f = fopen(path, "rb");
   sqlite3_free(path);
   sqlite3_free(owned);
   if (!f) return 1;
   fclose(f);
   return 0;
+#endif
 }
 
 int doltliteCredsRemove(const char *dir, const char *kid) {
@@ -1030,60 +1279,30 @@ int doltliteCredsLoadPubKey(const char *dir, const char *kid,
                             unsigned char pub[DOLTLITE_PUBKEY_LEN]) {
   char *owned = NULL;
   char *path = NULL;
-  FILE *f = NULL;
   char *json = NULL;
-  char *kty = NULL;
-  char *crv = NULL;
-  char *xstr = NULL;
   char *derivedKid = NULL;
   unsigned char *raw = NULL;
-  unsigned char kidRaw[DOLTLITE_KID_RAW_LEN];
   size_t rawlen = 0;
-  long sz;
+  size_t sz = 0;
   int rc = 1;
 
-  if (!dir) {
-    owned = doltliteCredsDir();
-    dir = owned;
-  }
-  if (!dir) return 1;
+  if (credsResolveDir(dir, &owned, &dir) || !dir) return 1;
   path = credsFilePath(dir, kid);
   if (!path) goto done;
 
-  f = fopen(path, "rb");
-  if (!f) goto done;
-  if (fseek(f, 0, SEEK_END) != 0) goto done;
-  sz = ftell(f);
-  if (sz < 0 || sz > 1 << 20) goto done;
-  if (fseek(f, 0, SEEK_SET) != 0) goto done;
-  json = (char *)sqlite3_malloc((size_t)sz + 1);
-  if (!json) goto done;
-  if (fread(json, 1, (size_t)sz, f) != (size_t)sz) goto done;
-  json[sz] = '\0';
+  if (credsReadTextFile(path, 1 << 20, &json, &sz)) goto done;
 
-  if (credsJsonObjectValue(json, "d")) goto done;
-  kty = jsonFindString(json, "kty");
-  crv = jsonFindString(json, "crv");
-  if (!kty || strcmp(kty, "OKP") != 0) goto done;
-  if (!crv || strcmp(crv, "Ed25519") != 0) goto done;
-  xstr = jsonFindString(json, "x");
-  if (!xstr) goto done;
-  if (doltliteBase64UrlDecode(xstr, &raw, &rawlen)) goto done;
-  if (rawlen != DOLTLITE_PUBKEY_LEN) goto done;
-  doltliteSha512_224(raw, rawlen, kidRaw);
-  derivedKid = doltliteBase32Encode(kidRaw, sizeof(kidRaw));
+  if (credsJsonHasPrivateKey(json)) goto done;
+  if (credsParseJwkPubKey(json, 0, &raw, &rawlen)) goto done;
+  derivedKid = credsKidFromPub(raw);
   if (!derivedKid || strcmp(derivedKid, kid) != 0) goto done;
   memcpy(pub, raw, DOLTLITE_PUBKEY_LEN);
   rc = 0;
 
 done:
-  if (f) fclose(f);
-  sqlite3_free(json);
+  credsWipeAndFree(json, sz + 1);
   sqlite3_free(path);
   sqlite3_free(owned);
-  sqlite3_free(kty);
-  sqlite3_free(crv);
-  sqlite3_free(xstr);
   sqlite3_free(derivedKid);
   sqlite3_free(raw);
   return rc;
@@ -1091,43 +1310,45 @@ done:
 
 static int credsFileContainsPrivateJwk(const char *dir, const char *name) {
   char *path = NULL;
-  FILE *f = NULL;
   char *json = NULL;
-  size_t pathLen;
-  long sz;
-  int found = 0;
+  size_t dirLen, nameLen, pathLen;
+  size_t sz = 0;
+  int found = 1;
 #ifdef _WIN32
   DWORD attrs;
 #else
   struct stat st;
 #endif
 
-  pathLen = strlen(dir) + strlen(name) + 2;
-  path = (char *)sqlite3_malloc(pathLen);
-  if (!path) return 0;
+  dirLen = strlen(dir);
+  nameLen = strlen(name);
+  if (dirLen > (size_t)0x7fffffff - 2 ||
+      nameLen > (size_t)0x7fffffff - 2 - dirLen) {
+    return 1;
+  }
+  pathLen = dirLen + nameLen + 2;
+  path = (char *)sqlite3_malloc((int)pathLen);
+  if (!path) return 1;
   snprintf(path, pathLen, "%s/%s", dir, name);
 #ifdef _WIN32
   attrs = GetFileAttributesA(path);
-  if (attrs == INVALID_FILE_ATTRIBUTES ||
-      (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) goto done;
+  if (attrs == INVALID_FILE_ATTRIBUTES) goto done;
+  if ((attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+    found = 0;
+    goto done;
+  }
 #else
-  if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) goto done;
+  if (stat(path, &st) != 0) goto done;
+  if (!S_ISREG(st.st_mode)) {
+    found = 0;
+    goto done;
+  }
 #endif
-  f = fopen(path, "rb");
-  if (!f) goto done;
-  if (fseek(f, 0, SEEK_END) != 0) goto done;
-  sz = ftell(f);
-  if (sz < 0 || sz > 1 << 20) goto done;
-  if (fseek(f, 0, SEEK_SET) != 0) goto done;
-  json = (char *)sqlite3_malloc((size_t)sz + 1);
-  if (!json) goto done;
-  if (fread(json, 1, (size_t)sz, f) != (size_t)sz) goto done;
-  json[sz] = '\0';
-  found = credsJsonObjectValue(json, "d") != NULL;
+  if (credsReadTextFile(path, 1 << 20, &json, &sz)) goto done;
+  found = credsJsonHasPrivateKey(json);
 
 done:
-  if (f) fclose(f);
-  sqlite3_free(json);
+  credsWipeAndFree(json, sz + 1);
   sqlite3_free(path);
   return found;
 }
@@ -1139,29 +1360,20 @@ int doltliteCredsValidateAuthDir(const char *dir) {
 
   if (!dir || dirOpen(&it, dir)) return 1;
   while ((name = dirNext(&it)) != NULL) {
-    size_t n = strlen(name);
-    char *kid;
+    char kid[64];
     unsigned char pub[DOLTLITE_PUBKEY_LEN];
-    if (!(n > 4 && strcmp(name + n - 4, ".jwk") == 0)) {
+    int krc = credsExtractJwkKid(name, kid, sizeof(kid));
+    if (krc == 0) {
       if (credsFileContainsPrivateJwk(dir, name)) {
         rc = 1;
         break;
       }
       continue;
     }
-    kid = (char *)sqlite3_malloc(n - 4 + 1);
-    if (!kid) {
+    if (krc < 0 || doltliteCredsLoadPubKey(dir, kid, pub) != 0) {
       rc = 1;
       break;
     }
-    memcpy(kid, name, n - 4);
-    kid[n - 4] = '\0';
-    if (!credsKidValid(kid) || doltliteCredsLoadPubKey(dir, kid, pub) != 0) {
-      rc = 1;
-      sqlite3_free(kid);
-      break;
-    }
-    sqlite3_free(kid);
   }
   dirClose(&it);
   return rc;
@@ -1188,8 +1400,11 @@ int doltliteCredsVerifyBearer(const char *authValue, const char *expectedAudienc
   if (now < 0) return 1;
 
   jwt = authValue;
-  if (strncmp(jwt, "Bearer ", 7) == 0) jwt += 7;
-  while (*jwt == ' ') jwt++;
+  if (!doltliteAsciiPrefixNoCase(jwt, "bearer")) return 1;
+  jwt += 6;
+  if (*jwt != ' ' && *jwt != '\t') return 1;
+  while (*jwt == ' ' || *jwt == '\t') jwt++;
+  if (!*jwt) return 1;
 
   dot1 = strchr(jwt, '.');
   if (!dot1) return 1;
@@ -1283,39 +1498,65 @@ static void credsSettingsFree(CredsSetting *p) {
   }
 }
 
+static int credsConfigKeyValid(const char *key) {
+  if (!key) return 0;
+  if (strcmp(key, "user.creds") == 0) return 1;
+  return strncmp(key, "remote.", 7) == 0 && credsKidValid(key + 7);
+}
+
+static int credsConfigValueValid(const char *value) {
+  return value && (strcmp(value, "anonymous") == 0 || credsKidValid(value));
+}
+
+static CredsSetting *credsFindSetting(CredsSetting *head, const char *key) {
+  CredsSetting *p;
+  for (p = head; p; p = p->next) {
+    if (strcmp(p->key, key) == 0) return p;
+  }
+  return NULL;
+}
+
 /* Keys this build does not know are kept and written back, so an older
 ** build neither rejects nor drops a newer build's settings. With repair set,
 ** malformed lines are dropped instead of failing the read. */
 static int credsSettingsRead(const char *path, CredsSetting **out, int repair) {
-  FILE *f = fopen(path, "rb");
-  char line[1024];
+  char *data = NULL;
+  size_t dataLen = 0;
+  int notFound = 0;
+  const char *cur, *end;
   CredsSetting **tail = out;
   *out = NULL;
-  if (!f) return errno == ENOENT ? 0 : 1;
-  while (fgets(line, sizeof(line), f)) {
-    size_t n = strlen(line);
+  if (credsReadFile(path, 1 << 20, &data, &dataLen, &notFound)) {
+    return notFound ? 0 : 1;
+  }
+  cur = data;
+  end = data + dataLen;
+  while (cur < end) {
+    const char *nl = (const char *)memchr(cur, '\n', (size_t)(end - cur));
+    const char *lineEnd = nl ? nl : end;
+    size_t n = (size_t)(lineEnd - cur);
+    char line[1024];
     char *eq = NULL;
     int bad = 0;
-    CredsSetting *p, *prev;
-    if (n && line[n-1] == '\n') {
-      line[--n] = 0;
-    } else if (!feof(f)) {
-      int c;
-      while ((c = fgetc(f)) != EOF && c != '\n') {}
-      bad = 1;
-    }
-    if (n && line[n-1] == '\r') line[--n] = 0;
-    if (!bad && !n) continue;
-    if (!bad) eq = strchr(line, '=');
-    if (!eq || eq == line) {
+    CredsSetting *p;
+    if (n >= sizeof(line) || (n > 0 && memchr(cur, 0, n) != NULL)) {
       bad = 1;
     } else {
-      *eq++ = 0;
+      memcpy(line, cur, n);
+      line[n] = '\0';
+      if (n && line[n - 1] == '\r') line[--n] = '\0';
+    }
+    cur = nl ? nl + 1 : end;
+    if (!bad && !n) continue;
+    if (!bad) eq = strchr(line, '=');
+    if (!bad && (!eq || eq == line)) {
+      bad = 1;
+    } else if (!bad) {
+      *eq++ = '\0';
       if (!strcmp(line, "user.creds") || !strncmp(line, "remote.", 7)) {
-        if (strcmp(line, "user.creds") && !credsKidValid(line + 7)) bad = 1;
-        if (strcmp(eq, "anonymous") && !credsKidValid(eq)) bad = 1;
-        for (prev = *out; prev && !bad; prev = prev->next) {
-          if (!strcmp(prev->key, line)) bad = 1;
+        if (!credsConfigKeyValid(line) || !credsConfigValueValid(eq) ||
+            credsFindSetting(*out, line)) {
+          bad = 1;
         }
       }
     }
@@ -1323,7 +1564,7 @@ static int credsSettingsRead(const char *path, CredsSetting **out, int repair) {
       if (repair) continue;
       goto bad;
     }
-    p = sqlite3_malloc(sizeof(*p));
+    p = (CredsSetting *)sqlite3_malloc(sizeof(*p));
     if (!p) goto bad;
     memset(p, 0, sizeof(*p));
     *tail = p;
@@ -1332,11 +1573,10 @@ static int credsSettingsRead(const char *path, CredsSetting **out, int repair) {
     p->value = dlStrDup(eq);
     if (!p->key || !p->value) goto bad;
   }
-  if (ferror(f)) goto bad;
-  fclose(f);
+  sqlite3_free(data);
   return 0;
 bad:
-  fclose(f);
+  sqlite3_free(data);
   credsSettingsFree(*out);
   *out = NULL;
   return 1;
@@ -1352,9 +1592,9 @@ static char *credsConfigPath(const char *dir, const char *suffix) {
 int doltliteCredsConfigSet(
   const char *dir, const char *key, const char *value, int onlyIfMissing
 ) {
-  char *owned = NULL, *path = NULL, *lockPath = NULL, *tmp = NULL;
+  char *owned = NULL, *path = NULL, *lockPath = NULL, *buf = NULL;
   CredsSetting *settings = NULL, *p;
-  FILE *f = NULL;
+  size_t bufLen = 0, off = 0;
   int rc = 1;
 #ifdef _WIN32
   HANDLE lock = INVALID_HANDLE_VALUE;
@@ -1362,15 +1602,12 @@ int doltliteCredsConfigSet(
 #else
   int lock = -1;
 #endif
-  if (strcmp(key, "user.creds") &&
-      (strncmp(key, "remote.", 7) || !credsKidValid(key+7))) return 1;
-  if (value && strcmp(value, "anonymous") && !credsKidValid(value)) return 1;
-  if (!dir) dir = owned = doltliteCredsDir();
-  if (!dir || mkdirp(dir)) goto done;
+  if (!credsConfigKeyValid(key)) return 1;
+  if (value && !credsConfigValueValid(value)) return 1;
+  if (credsResolveDir(dir, &owned, &dir) || !dir || mkdirp(dir)) goto done;
   path = credsConfigPath(dir, "");
-  tmp = credsConfigPath(dir, ".tmp");
   lockPath = credsConfigPath(dir, ".lock");
-  if (!path || !tmp || !lockPath) goto done;
+  if (!path || !lockPath) goto done;
 #ifdef _WIN32
   lock = CreateFileA(lockPath, GENERIC_READ | GENERIC_WRITE,
                     FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_ALWAYS,
@@ -1378,16 +1615,18 @@ int doltliteCredsConfigSet(
   if (lock == INVALID_HANDLE_VALUE ||
       !LockFileEx(lock, LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &ov)) goto done;
 #else
+#ifdef O_NOFOLLOW
+  lock = open(lockPath, O_RDWR | O_CREAT | O_NOFOLLOW, 0600);
+#else
   lock = open(lockPath, O_RDWR | O_CREAT, 0600);
+#endif
   if (lock < 0) goto done;
   while (flock(lock, LOCK_EX)) {
     if (errno != EINTR) goto done;
   }
 #endif
   if (credsSettingsRead(path, &settings, 1)) goto done;
-  for (p = settings; p; p = p->next) {
-    if (!strcmp(p->key, key)) break;
-  }
+  p = credsFindSetting(settings, key);
   if (p && onlyIfMissing) { rc = 0; goto done; }
   if (!p) {
     p = sqlite3_malloc(sizeof(*p));
@@ -1401,36 +1640,36 @@ int doltliteCredsConfigSet(
   sqlite3_free(p->value);
   p->value = value ? dlStrDup(value) : NULL;
   if (value && !p->value) goto done;
-#ifdef _WIN32
-  f = fopen(tmp, "wb");
-#else
-  {
-    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
-    if (fd < 0) goto done;
-    fchmod(fd, 0600);
-    f = fdopen(fd, "wb");
-    if (!f) close(fd);
-  }
-#endif
-  if (!f) goto done;
   for (p = settings; p; p = p->next) {
-    if (p->value && fprintf(f, "%s=%s\n", p->key, p->value) < 0) goto done;
+    size_t klen, vlen;
+    if (!p->value) continue;
+    klen = strlen(p->key);
+    vlen = strlen(p->value);
+    if (klen > (size_t)0x7fffffff - 2 ||
+        vlen > (size_t)0x7fffffff - 2 - klen ||
+        bufLen > (size_t)0x7fffffff - 1 - (klen + vlen + 2)) {
+      goto done;
+    }
+    bufLen += klen + 1 + vlen + 1;
   }
-  if (fflush(f)) goto done;
-#ifndef _WIN32
-  if (fsync(fileno(f))) goto done;
-#endif
-  if (fclose(f)) { f = NULL; goto done; }
-  f = NULL;
-#ifdef _WIN32
-  if (!MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
-    goto done;
-#else
-  if (rename(tmp, path)) goto done;
-#endif
+  buf = (char *)sqlite3_malloc((int)(bufLen + 1));
+  if (!buf) goto done;
+  for (p = settings; p; p = p->next) {
+    size_t klen, vlen;
+    if (!p->value) continue;
+    klen = strlen(p->key);
+    vlen = strlen(p->value);
+    memcpy(buf + off, p->key, klen);
+    off += klen;
+    buf[off++] = '=';
+    memcpy(buf + off, p->value, vlen);
+    off += vlen;
+    buf[off++] = '\n';
+  }
+  buf[off] = '\0';
+  if (credsReplaceDurable(dir, path, buf, bufLen, 0)) goto done;
   rc = 0;
 done:
-  if (f) fclose(f);
 #ifdef _WIN32
   if (lock != INVALID_HANDLE_VALUE) {
     UnlockFileEx(lock, 0, 1, 0, &ov);
@@ -1439,42 +1678,118 @@ done:
 #else
   if (lock >= 0) close(lock);
 #endif
+  sqlite3_free(buf);
   credsSettingsFree(settings);
   sqlite3_free(owned);
   sqlite3_free(path);
-  sqlite3_free(tmp);
   sqlite3_free(lockPath);
   return rc;
 }
 
-char *doltliteCredsRemoteKey(const char *url) {
-  char *canonical = dlStrDup(url);
-  char *end, *p, *key, *hash;
+static char *credsRemoteKey(const char *url, int *pOom) {
+  const char *sep;
+  const char *authStart;
+  const char *authEnd;
+  size_t schemeLen, urlLen, outLen;
+  int isHttps = 0, isHttp = 0;
+  char *canonical = NULL;
+  char *key = NULL, *hash = NULL;
   unsigned char digest[DOLTLITE_KID_RAW_LEN];
-  if (!canonical) return NULL;
-  end = strstr(canonical, "://");
-  if (!end) { sqlite3_free(canonical); return NULL; }
-  end = strchr(end + 3, '/');
-  if (!end) end = canonical + strlen(canonical);
-  for (p = canonical; p < end; p++) {
-    if (*p >= 'A' && *p <= 'Z') *p += 'a' - 'A';
+
+  if (pOom) *pOom = 0;
+  if (!url) return NULL;
+  sep = strstr(url, "://");
+  if (!sep || sep == url) return NULL;
+
+  schemeLen = (size_t)(sep - url);
+  urlLen = strlen(url);
+  if (urlLen > (size_t)0x7fffffff - 1) return NULL;
+
+  isHttps = (schemeLen == 5 && doltliteAsciiPrefixNoCase(url, "https"));
+  isHttp = (schemeLen == 4 && doltliteAsciiPrefixNoCase(url, "http"));
+
+  authStart = sep + 3;
+  authEnd = strchr(authStart, '/');
+  if (!authEnd) authEnd = url + urlLen;
+
+  if (isHttps || isHttp) {
+    DoltliteHttpUrl parsed;
+    int defaultPort = isHttps ? 443 : 80;
+    size_t i;
+    char *dst;
+
+    if (!doltliteParseHttpUrl(url, &parsed)) return NULL;
+
+    canonical = (char *)sqlite3_malloc((int)(urlLen + 1));
+    if (!canonical) {
+      if (pOom) *pOom = 1;
+      return NULL;
+    }
+    dst = canonical;
+    for (i = 0; i < schemeLen; i++) {
+      *dst++ = (char)doltliteAsciiLower((unsigned char)url[i]);
+    }
+    memcpy(dst, "://", 3);
+    dst += 3;
+    if (parsed.bracketed) *dst++ = '[';
+    for (i = 0; i < parsed.nHost; i++) {
+      *dst++ = (char)doltliteAsciiLower((unsigned char)parsed.zHost[i]);
+    }
+    if (parsed.bracketed) *dst++ = ']';
+    if (parsed.hasPort && parsed.port != defaultPort) {
+      int nPort = snprintf(dst, (size_t)((canonical + urlLen + 1) - dst),
+                           ":%u", (unsigned int)parsed.port);
+      if (nPort < 0) {
+        sqlite3_free(canonical);
+        return NULL;
+      }
+      dst += nPort;
+    }
+    if (parsed.nPath > 0) {
+      memcpy(dst, parsed.zPath, parsed.nPath);
+      dst += parsed.nPath;
+    }
+    *dst = '\0';
+    outLen = (size_t)(dst - canonical);
+  } else {
+    size_t i;
+    canonical = dlStrDup(url);
+    if (!canonical) {
+      if (pOom) *pOom = 1;
+      return NULL;
+    }
+    for (i = 0; i < (size_t)(authEnd - url); i++) {
+      canonical[i] = (char)doltliteAsciiLower((unsigned char)canonical[i]);
+    }
+    outLen = strlen(canonical);
+    while (outLen > 0 && canonical[outLen - 1] == '/') {
+      canonical[--outLen] = '\0';
+    }
   }
-  if (end-canonical >= 4 && !strncmp(canonical, "https://", 8) &&
-      !memcmp(end-4, ":443", 4)) memmove(end-4, end, strlen(end)+1);
-  p = canonical + strlen(canonical);
-  while (p > canonical && p[-1] == '/') *--p = 0;
-  doltliteSha512_224((const unsigned char*)canonical, strlen(canonical), digest);
+
+  doltliteSha512_224((const unsigned char *)canonical, outLen, digest);
   sqlite3_free(canonical);
   hash = doltliteBase32Encode(digest, sizeof(digest));
-  if (!hash) return NULL;
-  key = sqlite3_malloc(strlen(hash)+8);
-  if (key) sprintf(key, "remote.%s", hash);
+  if (!hash) {
+    if (pOom) *pOom = 1;
+    return NULL;
+  }
+  key = (char *)sqlite3_malloc((int)(strlen(hash) + 8));
+  if (key) {
+    sprintf(key, "remote.%s", hash);
+  } else if (pOom) {
+    *pOom = 1;
+  }
   sqlite3_free(hash);
   return key;
 }
 
+char *doltliteCredsRemoteKey(const char *url) {
+  return credsRemoteKey(url, NULL);
+}
+
 static char *credsResolveKid(const char *name) {
-  unsigned char pub[32], digest[DOLTLITE_KID_RAW_LEN];
+  unsigned char pub[32];
   uint32_t bits = 0;
   int nbit = 0, n = 0;
   size_t i;
@@ -1493,8 +1808,7 @@ static char *credsResolveKid(const char *name) {
     }
   }
   if (n != 32 || (bits & 15)) return NULL;
-  doltliteSha512_224(pub, sizeof(pub), digest);
-  return doltliteBase32Encode(digest, sizeof(digest));
+  return credsKidFromPub(pub);
 }
 
 int doltliteCredsLoadNamed(const char *dir, const char *name, DoltliteCreds **out) {
@@ -1507,19 +1821,13 @@ int doltliteCredsLoadNamed(const char *dir, const char *name, DoltliteCreds **ou
 }
 
 int doltliteCredsImport(const char *path, DoltliteCreds **out) {
-  char json[4097];
-  FILE *f = fopen(path, "rb");
-  size_t n;
-  int rc;
+  char *json = NULL;
+  size_t n = 0;
+  int rc = 1;
   *out = NULL;
-  if (!f) return 1;
-  n = fread(json, 1, sizeof(json)-1, f);
-  rc = ferror(f) || !feof(f) || memchr(json, 0, n) != NULL;
-  fclose(f);
-  if (rc) return 1;
-  json[n] = 0;
+  if (!path || credsReadTextFile(path, 4096, &json, &n)) return 1;
   rc = doltliteCredsFromJwk(json, out);
-  memset(json, 0, sizeof(json));
+  credsWipeAndFree(json, n + 1);
   return rc;
 }
 
@@ -1527,7 +1835,8 @@ int doltliteCredsResolve(
   const char *dir, const char *override, const char *url,
   DoltliteCreds **out, char **source, char **error
 ) {
-  char *selected = NULL, *key = NULL;
+  char *selected = NULL, *key = NULL, *ownedDir = NULL;
+  const char *effectiveDir = NULL;
   CredsSetting *settings = NULL, *setting;
   char **kids = NULL;
   const char *why = NULL;
@@ -1548,9 +1857,14 @@ int doltliteCredsResolve(
     }
   }
   if (!selected) {
-    char *ownedDir = dir ? NULL : doltliteCredsDir();
-    char *path = dir || ownedDir ? credsConfigPath(dir ? dir : ownedDir, "") : NULL;
-    if (!path) { sqlite3_free(ownedDir); goto oom; }
+    char *path;
+    if (credsResolveDir(dir, &ownedDir, &effectiveDir)) goto oom;
+    if (!effectiveDir) {
+      rc = DOLTLITE_CREDS_NONE;
+      goto done;
+    }
+    path = credsConfigPath(effectiveDir, "");
+    if (!path) goto oom;
     if (credsSettingsRead(path, &settings, 0)) {
       char message[1200];
       snprintf(message, sizeof(message),
@@ -1558,42 +1872,44 @@ int doltliteCredsResolve(
           path);
       *error = dlStrDup(message);
       sqlite3_free(path);
-      sqlite3_free(ownedDir);
       if (!*error) goto oom;
       goto done;
     }
     sqlite3_free(path);
-    sqlite3_free(ownedDir);
-    if (url) {
-      key = doltliteCredsRemoteKey(url);
-      if (!key) goto oom;
-      for (setting = settings; setting; setting = setting->next) {
-        if (!strcmp(setting->key, key)) {
-          selected = dlStrDup(setting->value);
-          if (!selected) goto oom;
-          why = "remote";
-          break;
-        }
+    if (url && strstr(url, "://")) {
+      int keyOom = 0;
+      key = credsRemoteKey(url, &keyOom);
+      if (!key) {
+        if (keyOom) goto oom;
+        *error = dlStrDup("invalid remote URL");
+        if (!*error) goto oom;
+        goto done;
+      }
+      setting = credsFindSetting(settings, key);
+      if (setting) {
+        selected = dlStrDup(setting->value);
+        if (!selected) goto oom;
+        why = "remote";
       }
     }
     if (!selected) {
-      for (setting = settings; setting; setting = setting->next) {
-        if (!strcmp(setting->key, "user.creds")) {
-          selected = dlStrDup(setting->value);
-          if (!selected) goto oom;
-          why = "default";
-          break;
-        }
+      setting = credsFindSetting(settings, "user.creds");
+      if (setting) {
+        selected = dlStrDup(setting->value);
+        if (!selected) goto oom;
+        why = "default";
       }
     }
   }
   if (!selected) {
-    if (doltliteCredsList(dir, &kids, &n)) {
+    if (doltliteCredsList(effectiveDir, &kids, &n)) {
       *error = dlStrDup("cannot read credential directory");
+      if (!*error) goto oom;
       goto done;
     }
     if (n > 1) {
       *error = dlStrDup("multiple credentials found; select one with dolt_creds_use()");
+      if (!*error) goto oom;
       goto done;
     }
     if (!n) { rc = DOLTLITE_CREDS_NONE; goto done; }
@@ -1603,14 +1919,27 @@ int doltliteCredsResolve(
   }
   if (!strcmp(selected, "anonymous")) {
     rc = DOLTLITE_CREDS_ANONYMOUS;
-  } else if (doltliteCredsLoadNamed(dir, selected, out)) {
-    char message[256];
-    snprintf(message, sizeof(message),
-        "%s selected credential is missing, unreadable or invalid: %.52s; use dolt_creds_ls() and dolt_creds_use()",
-        why, selected);
-    *error = dlStrDup(message);
   } else {
-    rc = DOLTLITE_CREDS_SELECTED;
+    if (!effectiveDir && credsResolveDir(dir, &ownedDir, &effectiveDir)) {
+      goto oom;
+    }
+    if (!effectiveDir) {
+      char message[256];
+      snprintf(message, sizeof(message),
+          "%s selected credential cannot be loaded without a credentials directory: %.52s; set HOME or DOLTLITE_CREDS_DIR",
+          why, selected);
+      *error = dlStrDup(message);
+      if (!*error) goto oom;
+    } else if (doltliteCredsLoadNamed(effectiveDir, selected, out)) {
+      char message[256];
+      snprintf(message, sizeof(message),
+          "%s selected credential is missing, unreadable or invalid: %.52s; use dolt_creds_ls() and dolt_creds_use()",
+          why, selected);
+      *error = dlStrDup(message);
+      if (!*error) goto oom;
+    } else {
+      rc = DOLTLITE_CREDS_SELECTED;
+    }
   }
   if (source) {
     *source = dlStrDup(why);
@@ -1618,11 +1947,18 @@ int doltliteCredsResolve(
   }
   goto done;
 oom:
+  doltliteCredsFree(*out);
+  *out = NULL;
+  if (source) {
+    sqlite3_free(*source);
+    *source = NULL;
+  }
   sqlite3_free(*error);
   *error = dlStrDup("out of memory resolving credentials");
   rc = DOLTLITE_CREDS_ERROR;
 done:
   credsSettingsFree(settings);
+  sqlite3_free(ownedDir);
   sqlite3_free(selected);
   sqlite3_free(key);
   doltliteCredsFreeList(kids, n);

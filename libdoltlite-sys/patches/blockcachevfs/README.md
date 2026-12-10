@@ -131,7 +131,12 @@ idle-transition recovery checks.
 
 Google JSON media uploads include CRC32C. CBS verifies the matching checksum
 before handing full-object downloads to cache consumers, rejects short blocks,
-and preserves conditional 304 behavior. The Cargo-bundled static curl build
+and preserves conditional 304 behavior. Google JSON media GETs for immutable
+blocks must also return the exact block size. Missing, malformed, or mismatched
+checksums and wrong-sized block bodies are replayed through the existing
+bounded request backoff; exhaustion returns `SQLITE_CORRUPT` without publishing
+the unverified body to the block cache. Variable-length fetches, other provider
+requests, and upload retries retain their existing behavior. The Cargo-bundled static curl build
 keeps `CLOUDSQLITE_CAINFO`, honors `SSL_CERT_FILE` and `SSL_CERT_DIR`, and uses
 readable conventional CA paths only when neither environment setting is
 present. It does not weaken peer or hostname verification, and standalone CBS
@@ -199,6 +204,18 @@ After installation, verified resident mappings are persisted as clean and
 returned to the LRU. A newer local rewrite remains dirty and follows normal
 manifest conflict handling.
 
+`0019-google-json-crc-retry.patch` retries Google JSON media GET responses for
+immutable blocks that fail CRC32C or exact-size validation, using CBS's
+existing bounded transport retry sequence. Exhausted retries return the
+corruption error, and the unverified response body is never handed to the block
+cache. The focused `google_json_emulator_crc32c_guards_media_integrity`
+regression passes 1/1. It rejects corrupt bodies, missing or malformed CRC32C,
+and a short immutable block with a valid CRC. A permanently bad body exhausts
+the seven attempts in the existing retry budget and returns `SQLITE_CORRUPT`;
+a later clean GET fetches and reads the verified block. The expected-size
+signal applies only to immutable-block fetches. Conditional 304 responses and
+variable-size metadata keep native behavior.
+
 `0021-local-logical-file-size.patch` keeps the in-memory exact EOF current
 after successful ordinary local copy-on-write writes and truncates. The
 published manifest remains unchanged until the normal upload path runs.
@@ -213,3 +230,45 @@ BLOCKCACHEVFS_GOOGLE_JSON_ENDPOINT=http://127.0.0.1:4443 \
 BLOCKCACHEVFS_TEST_PATTERN=bcvfs_session_publication.test \
 tools/run_blockcachevfs_cbs_tests
 ```
+
+## Upstream overlap review, 2026-12-10
+
+Compared the checked-in CBS Fossil source `50e099ad7b` (2026-07-14) with
+upstream trunk `997acb171b` (2026-11-24).
+
+- Production patches `0001-0004` and `0012` add endpoint-configurable Google
+  access, the JSON API, conditional manifest creation, and S3 support. The
+  S3 patch selects TLS-valid path-style URLs for dotted bucket names. Raw
+  `bcvmodule.c` registers Google and Azure only, hardcodes the Google XML
+  endpoint, and contains no S3 module or conditional-create operation. Raw
+  `bcvutil.c` enables curl verbose output without a credential-filtering
+  callback.
+- Production patches `0005`, `0006`, and `0008` add manifest-aware `xAccess`,
+  a finite database extent, and bounded header reads. In both raw trees
+  `bcvfsAccess()` returns false for every path, `bcvfsFileSize()` returns the
+  large sentinel, and reads at offset zero rewrite header bytes 18 and 19
+  without checking the requested length. Patches `0009-0011` add DoltLite
+  lock-sidecar handling, successful no-op truncation, and upload-lock hooks.
+  Raw `bcvfsOpen()` treats the lock sidecar as a database name,
+  `bcvfsTruncate()` asserts that a cache allocation exists after its no-op
+  case, and `bcvfsUpload()` has no DoltLite hook.
+- Production patches `0013-0018` and `0021` add bounded staged slots, session
+  publication and recovery, and exact logical sizes. Both raw trees have
+  `SQLITE_BCV_CACHESIZE`, `SQLITE_BCV_NREQUEST`, and local database IDs. Their
+  allocator can take an unused slot before enforcing the cache limit, the
+  open path rejects a missing or empty manifest database, and the upload loop
+  uses `nRequest` for ordinary uploads. Neither tree contains the session
+  tables, guard protocol, pending-publication recovery, or exact-size trailer.
+  The combined patch `0017` retains the former `0019-0025` intents. Patch
+  `0019` adds bounded retries for invalid Google JSON immutable-block bodies.
+  Trunk adds read statistics; it has no Google JSON CRC32C verification,
+  Bearer refresh callback, or physical upload progress events. Raw CBS supports
+  `CLOUDSQLITE_CAINFO`; the bundled-curl build also uses
+  `SSL_CERT_FILE` and `SSL_CERT_DIR`.
+- Across these production areas, no patch is already fully implemented in
+  either raw tree. Existing cache limits, request counts, database IDs, and
+  `CLOUDSQLITE_CAINFO` are partial foundations for the described changes.
+- The separate `blockcachevfs-tests/` patches apply to a disposable Tcl test
+  checkout in `tools/run_blockcachevfs_cbs_tests`. They are regressions and
+  fixtures, separate from production changes. With both patch series applied,
+  each Google JSON and S3 run reports zero errors from 178 tests.

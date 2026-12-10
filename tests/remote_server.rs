@@ -1303,7 +1303,7 @@ Transfer-Encoding: chunked\r\n\
         b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-Large: ".to_vec();
     oversized_trailer.resize(oversized_trailer.len() + 64 * 1024, b'a');
 
-    let malformed: [(&str, &[u8], c_int); 13] = [
+    let malformed: [(&str, &[u8], c_int); 15] = [
         (
             "non-hex chunk size",
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nG\r\nx\r\n0\r\n\r\n",
@@ -1368,6 +1368,16 @@ Transfer-Encoding: chunked\r\n\
             "chunk trailers exceed their size limit",
             &oversized_trailer,
             ffi::SQLITE_TOOBIG,
+        ),
+        (
+            "invalid chunk-trailer field name",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-Bad Name: value\r\n\r\n",
+            ffi::SQLITE_PROTOCOL,
+        ),
+        (
+            "control byte in chunk-trailer field value",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX-Test: bad\x01value\r\n\r\n",
+            ffi::SQLITE_PROTOCOL,
         ),
     ];
     for (label, response, expected_rc) in malformed {
@@ -1650,6 +1660,40 @@ fn remote_server_rejects_unknown_vfs() {
         result,
         Err(Error::SqliteFailure(code, _)) if code.extended_code == rusqlite::ffi::SQLITE_ERROR
     ));
+}
+
+#[test]
+fn remote_server_rejects_non_directory_default_vfs_root() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let file_root = temp.path().join("not-a-directory");
+    std::fs::write(&file_root, b"file root").expect("create file root");
+
+    let result = RemoteServer::start(&file_root);
+    assert!(matches!(
+        result,
+        Err(Error::SqliteFailure(code, _)) if code.extended_code == ffi::SQLITE_ERROR
+    ));
+}
+
+#[test]
+fn remote_server_allows_named_vfs_namespace_without_host_directory() -> Result<()> {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let virtual_root = temp.path().join("virtual-root");
+    let counting_vfs = CountingVfs::new();
+    let vfs_name = counting_vfs.name().to_owned();
+    let options = RemoteServerOptions::new().vfs_name(vfs_name);
+    let server = RemoteServer::start_with_options(&virtual_root, &options)?;
+
+    let response = send_http_request(
+        server.port(),
+        b"GET /missing.db/refs HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+    );
+    assert!(response.starts_with("HTTP/1.1 404 Not Found\r\n"));
+    assert!(
+        counting_vfs.accesses() > 0,
+        "the selected VFS must handle access checks below a virtual root"
+    );
+    Ok(())
 }
 
 #[test]

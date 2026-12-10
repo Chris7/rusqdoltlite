@@ -2705,6 +2705,7 @@ enum StorageFaultAction {
     AlwaysForbidden,
     CreateThenReject,
     CreateCorruptedThenReject,
+    AlwaysCorruptDownloadBody,
 }
 
 #[cfg(feature = "remote")]
@@ -2725,6 +2726,7 @@ impl StorageFaultAction {
             Self::AlwaysForbidden => 12,
             Self::CreateThenReject => 13,
             Self::CreateCorruptedThenReject => 14,
+            Self::AlwaysCorruptDownloadBody => 15,
         }
     }
 }
@@ -2758,6 +2760,7 @@ struct StorageFaultProxy {
     action: Arc<AtomicU8>,
     matched: Arc<AtomicUsize>,
     faulted: Arc<AtomicUsize>,
+    block_gets: Arc<AtomicUsize>,
     kill_pid: Arc<AtomicUsize>,
     upload_checksums_valid: Arc<Mutex<Vec<bool>>>,
     block_put_observations: Arc<Mutex<Vec<BlockPutObservation>>>,
@@ -2791,6 +2794,7 @@ impl StorageFaultProxy {
         let action = Arc::new(AtomicU8::new(0));
         let matched = Arc::new(AtomicUsize::new(0));
         let faulted = Arc::new(AtomicUsize::new(0));
+        let block_gets = Arc::new(AtomicUsize::new(0));
         let kill_pid = Arc::new(AtomicUsize::new(0));
         let upload_checksums_valid = Arc::new(Mutex::new(Vec::new()));
         let upload_checksums_valid_thread = Arc::clone(&upload_checksums_valid);
@@ -2810,6 +2814,7 @@ impl StorageFaultProxy {
         let thread_action = Arc::clone(&action);
         let thread_matched = Arc::clone(&matched);
         let thread_faulted = Arc::clone(&faulted);
+        let thread_block_gets = Arc::clone(&block_gets);
         let thread_kill_pid = Arc::clone(&kill_pid);
         let thread = thread::spawn(move || {
             while !thread_stop.load(Ordering::Acquire) {
@@ -2830,6 +2835,7 @@ impl StorageFaultProxy {
                         action: &thread_action,
                         matched: &thread_matched,
                         faulted: &thread_faulted,
+                        block_gets: &thread_block_gets,
                         kill_pid: &thread_kill_pid,
                         upload_checksums_valid: &upload_checksums_valid_thread,
                         block_put_observations: &block_put_observations_thread,
@@ -2858,6 +2864,7 @@ impl StorageFaultProxy {
             action,
             matched,
             faulted,
+            block_gets,
             kill_pid,
             upload_checksums_valid,
             block_put_observations,
@@ -2900,6 +2907,10 @@ impl StorageFaultProxy {
 
     fn faulted(&self) -> usize {
         self.faulted.load(Ordering::Acquire)
+    }
+
+    fn block_gets(&self) -> usize {
+        self.block_gets.load(Ordering::Acquire)
     }
 
     fn upload_checksums_valid(&self) -> Vec<bool> {
@@ -3234,6 +3245,7 @@ struct StorageFaultControls<'a> {
     action: &'a AtomicU8,
     matched: &'a AtomicUsize,
     faulted: &'a AtomicUsize,
+    block_gets: &'a AtomicUsize,
     kill_pid: &'a AtomicUsize,
     upload_checksums_valid: &'a Mutex<Vec<bool>>,
     block_put_observations: &'a Mutex<Vec<BlockPutObservation>>,
@@ -3297,6 +3309,9 @@ fn handle_storage_fault_connection(
             .push(valid);
     }
     let request_fault = storage_fault_target(&method, &request_target, &body);
+    if request_fault == Some(StorageFaultTarget::BlockGet) {
+        controls.block_gets.fetch_add(1, Ordering::AcqRel);
+    }
     let configured_target = controls.target.load(Ordering::Acquire);
     let should_fault = request_fault.is_some_and(|fault| {
         let target_matches = fault.code() == configured_target
@@ -3308,18 +3323,19 @@ fn handle_storage_fault_connection(
         controls.matched.fetch_add(1, Ordering::AcqRel);
     }
     let action = controls.action.load(Ordering::Acquire);
-    let always_reject = matches!(
+    let always_fault = matches!(
         action,
         value if value == StorageFaultAction::AlwaysUnauthorized.code()
             || value == StorageFaultAction::AlwaysForbidden.code()
+            || value == StorageFaultAction::AlwaysCorruptDownloadBody.code()
     );
     let fault_now = should_fault
-        && (always_reject
+        && (always_fault
             || controls
                 .faulted
                 .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok());
-    if fault_now && always_reject {
+    if fault_now && always_fault {
         controls.faulted.fetch_add(1, Ordering::AcqRel);
     }
     let injected_status = if fault_now {
@@ -3761,7 +3777,10 @@ fn mutate_gcs_download_response(response: &[u8], action: u8) -> io::Result<Vec<u
     }
     let mut body = response[header_end..].to_vec();
     match action {
-        value if value == StorageFaultAction::CorruptDownloadBody.code() => {
+        value
+            if value == StorageFaultAction::CorruptDownloadBody.code()
+                || value == StorageFaultAction::AlwaysCorruptDownloadBody.code() =>
+        {
             let Some(first) = body.first_mut() else {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -7320,14 +7339,8 @@ fn assert_gcs_database_value(storage: &Storage, database_name: &str, expected_va
 }
 
 #[cfg(feature = "remote")]
-fn assert_gcs_download_fault_does_not_poison_cache(
-    proxy: &StorageFaultProxy,
-    storage: &Storage,
-    database_name: &str,
-    fault: StorageFaultAction,
-) {
-    let cache = tempfile::tempdir().expect("fresh GCS integrity reader cache");
-    let vfs = BlockCacheVfs::builder(cache.path())
+fn attach_gcs_integrity_reader(cache_path: &Path, storage: &Storage, alias: &str) -> BlockCacheVfs {
+    let vfs = BlockCacheVfs::builder(cache_path)
         .expect("GCS integrity reader VFS builder")
         .config(Config::CacheSize(8 * 1024 * 1024))
         .auth_callback(|provider, _account, _container| {
@@ -7339,9 +7352,21 @@ fn assert_gcs_download_fault_does_not_poison_cache(
         })
         .init_owned()
         .expect("initialize GCS integrity reader VFS");
-    let alias = format!("integrity_{}", std::process::id());
-    vfs.attach(&AttachSpec::new(storage.clone()).alias(&alias))
+    vfs.attach(&AttachSpec::new(storage.clone()).alias(alias))
         .expect("attach GCS integrity test container");
+    vfs
+}
+
+#[cfg(feature = "remote")]
+fn assert_gcs_download_fault_does_not_poison_cache(
+    proxy: &StorageFaultProxy,
+    storage: &Storage,
+    database_name: &str,
+    fault: StorageFaultAction,
+) {
+    let cache = tempfile::tempdir().expect("fresh GCS integrity reader cache");
+    let alias = format!("integrity_{}", std::process::id());
+    let vfs = attach_gcs_integrity_reader(cache.path(), storage, &alias);
 
     proxy.configure(StorageFaultTarget::BlockGet, fault);
     proxy.arm();
@@ -7377,6 +7402,53 @@ fn assert_gcs_download_fault_does_not_poison_cache(
     cached.close().expect("close cached GCS reader database");
     vfs.detach(&alias)
         .expect("detach GCS integrity reader container");
+}
+
+#[cfg(feature = "remote")]
+fn assert_gcs_permanent_download_corruption_is_bounded_and_recoverable(
+    proxy: &StorageFaultProxy,
+    storage: &Storage,
+    database_name: &str,
+) {
+    let cache = tempfile::tempdir().expect("fresh GCS permanent-fault cache");
+    let alias = format!("integrity_retry_{}", std::process::id());
+    let vfs = attach_gcs_integrity_reader(cache.path(), storage, &alias);
+
+    proxy.configure(
+        StorageFaultTarget::BlockGet,
+        StorageFaultAction::AlwaysCorruptDownloadBody,
+    );
+    proxy.arm();
+    let path = format!("/{alias}/{database_name}");
+    let error = vfs
+        .open(&path)
+        .expect_err("persistent invalid CRC32C must exhaust bounded retries");
+    proxy.disarm();
+
+    let attempts = proxy.faulted();
+    assert_eq!(proxy.matched(), attempts);
+    assert_eq!(attempts, 7, "initial GET plus the existing six retries");
+    assert_eq!(
+        error.sqlite_extended_error_code(),
+        Some(rusqlite::ffi::SQLITE_CORRUPT),
+        "persistent checksum failure must remain a corruption error"
+    );
+
+    let block_gets_before_recovery = proxy.block_gets();
+    let database = vfs
+        .open(&path)
+        .expect("a clean GET after the fault is disabled must recover");
+    assert!(
+        proxy.block_gets() > block_gets_before_recovery,
+        "the rejected body must not have become a usable cache entry"
+    );
+    let value: String = database
+        .query_row("SELECT value FROM payload", [], |row| row.get(0))
+        .expect("read data from the clean recovery response");
+    assert_eq!(value, "crc32c-seed");
+    database.close().expect("close recovered GCS database");
+    vfs.detach(&alias)
+        .expect("detach GCS permanent-fault container");
 }
 
 #[cfg(all(feature = "remote", not(target_arch = "wasm32")))]
@@ -7476,6 +7548,12 @@ fn google_json_emulator_crc32c_guards_media_integrity() {
             fault,
         );
     }
+
+    assert_gcs_permanent_download_corruption_is_bounded_and_recoverable(
+        &proxy,
+        &storage,
+        "integrity.sqlite",
+    );
 }
 
 #[test]
@@ -9242,6 +9320,12 @@ fn google_uri_session_reports_complete_block_upload_progress() {
         .expect("rejected URI session exposes its SQLite anchor");
     seed_uri_session_fault_data(database).expect("seed rejected-upload database");
     configure_uri_session_test_cache(database);
+    let rejected_baseline = rejected_events
+        .lock()
+        .expect("lock rejected baseline upload progress")
+        .last()
+        .copied()
+        .unwrap_or_default();
     rejected_events
         .lock()
         .expect("lock pre-rejection upload progress events")
@@ -9265,20 +9349,47 @@ fn google_uri_session_reports_complete_block_upload_progress() {
             .any(|observation| observation.injected_status == Some(412)),
         "proxy should reject the block PUT"
     );
+    let rejected_puts = proxy.block_put_observations();
+    let successful_puts = rejected_puts
+        .iter()
+        .filter(|observation| observation.injected_status.is_none())
+        .collect::<Vec<_>>();
+    let rejected_progress = rejected_events
+        .lock()
+        .expect("lock rejected upload progress events")
+        .clone();
+    let final_rejected_progress = rejected_progress
+        .last()
+        .copied()
+        .unwrap_or(rejected_baseline);
     assert!(
-        rejected_events
-            .lock()
-            .expect("lock rejected upload progress events")
-            .is_empty(),
-        "failed PUTs and missing-object verification must not advance progress"
-    );
-    assert!(
-        rejected_events
-            .lock()
-            .expect("lock rejected upload progress events")
+        rejected_progress
             .iter()
             .all(|progress| progress.expected.is_none()),
-        "a failed producer stage must not report a final denominator"
+        "a failed producer stage must not report a final denominator: {rejected_progress:?}"
+    );
+    assert!(
+        final_rejected_progress.uploaded_blocks - rejected_baseline.uploaded_blocks
+            == successful_puts.len() as u64,
+        "only complete successful block PUTs may advance upload progress; baseline={rejected_baseline:?}; final={final_rejected_progress:?}; PUTs={rejected_puts:?}"
+    );
+    assert_eq!(
+        final_rejected_progress.uploaded_bytes - rejected_baseline.uploaded_bytes,
+        successful_puts
+            .iter()
+            .map(|put| put.payload_bytes as u64)
+            .sum::<u64>(),
+        "failed PUTs and missing-object verification must not add uploaded bytes"
+    );
+    assert_eq!(
+        final_rejected_progress.reused_blocks - rejected_baseline.reused_blocks,
+        0,
+        "a missing immutable object must not count as reuse"
+    );
+    assert_eq!(
+        final_rejected_progress.reused_bytes - rejected_baseline.reused_bytes,
+        0,
+        "a missing immutable object must not add reused bytes"
     );
     assert!(
         matches!(
@@ -10260,13 +10371,22 @@ fn google_uri_session_retries_the_same_block_after_401_and_403() {
         let database = server
             .database_connection()
             .expect("URI session exposes its SQLite anchor");
+        configure_uri_session_test_cache_with(database, 64 * 1024 * 1024, 90);
+        database
+            .execute_batch("PRAGMA synchronous=OFF;")
+            .expect("defer credential-renewal staging to request completion");
         seed_uri_session_fault_data(database)
             .unwrap_or_else(|error| panic!("seed HTTP {status} retry database: {error:?}"));
-        stage_session_small_update(database, "FULL")
+        proxy.clear_block_put_observations();
+        stage_session_small_update(database, "OFF")
             .unwrap_or_else(|error| panic!("stage HTTP {status} retry data: {error:?}"));
         database
             .execute_batch("COMMIT")
             .unwrap_or_else(|error| panic!("commit HTTP {status} retry data: {error:?}"));
+        assert!(
+            proxy.block_put_observations().is_empty(),
+            "HTTP {status} update blocks should remain pending until request completion"
+        );
 
         proxy.configure(StorageFaultTarget::BlockPut, action);
         proxy.clear_block_put_observations();
@@ -10366,11 +10486,20 @@ fn google_uri_session_bounds_retries_when_credentials_are_permanently_denied() {
     let database = server
         .database_connection()
         .expect("URI session exposes its SQLite anchor");
+    configure_uri_session_test_cache_with(database, 64 * 1024 * 1024, 90);
+    database
+        .execute_batch("PRAGMA synchronous=OFF;")
+        .expect("defer denied staging to request completion");
     seed_uri_session_fault_data(database).expect("seed permanently denied database");
-    stage_session_small_update(database, "FULL").expect("stage permanently denied update");
+    proxy.clear_block_put_observations();
+    stage_session_small_update(database, "OFF").expect("stage permanently denied update");
     database
         .execute_batch("COMMIT")
         .expect("commit permanently denied update");
+    assert!(
+        proxy.block_put_observations().is_empty(),
+        "denied update blocks should remain pending until request completion"
+    );
 
     proxy.configure(
         StorageFaultTarget::BlockPut,

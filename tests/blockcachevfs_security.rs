@@ -45,9 +45,13 @@ listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 listener.bind(("127.0.0.1", 0))
 listener.listen(1)
 listener.settimeout(12)
-pathlib.Path(ready).write_text(str(listener.getsockname()[1]))
+ready_path = pathlib.Path(ready)
+ready_tmp = ready_path.with_name(ready_path.name + ".tmp")
+ready_tmp.write_text(str(listener.getsockname()[1]), encoding="ascii")
 context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
 context.load_cert_chain(certfile=cert, keyfile=key)
+# The Rust parent treats the ready path as complete as soon as it exists.
+ready_tmp.replace(ready_path)
 try:
     raw, _ = listener.accept()
     try:

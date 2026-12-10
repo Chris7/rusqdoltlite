@@ -10,25 +10,34 @@ Use `upgrade_git.sh` to fetch the exact upstream Git ref configured by
 remote sources, regenerates bindings, checks the local patch series, and runs
 the same bundled test suites. Commit SHAs and release tags are supported; the
 current vendored source is DoltLite master snapshot
-`ffa0eafa93ab695f7863703a2cdaaa3fb7663374` from 2026-10-30.
+`8c6837530e472b64bf8610381d45c4283d637695` from 2026-12-10.
 
 The HTTP regression review for this snapshot confirmed that upstream refreshes
-its inactivity deadline after successful reads. The progressing-response
-fixture completes after about 0.8 seconds, though the `http_idle_timeout_ms`
-query remains in the requested path and fails that test's path assertion. A
-separate stalled-response fixture returns `SQLITE_ERROR` rather than the
-expected `SQLITE_IOERR` phase diagnostic. Upstream's response parser also
-rejects the valid chunked response in
-`http_response_parser_accepts_chunked_framing_and_rejects_malformed_framing`.
-Keep those URL, diagnostic, and chunked-response contracts in the local patch
-series; only remove upstreamed behavior after the corresponding regressions
-pass against upstream.
+its inactivity deadline after successful reads and accepts valid chunked
+responses with binary payloads, chunk extensions, and trailers. A response
+dripped one byte every 100 ms completed in 0.803 seconds under a 500 ms
+environment timeout.
+A 750 ms stall returned `SQLITE_ERROR` after 0.501 seconds. The Rust API expects
+`SQLITE_IOERR` for this phase. `http_idle_timeout_ms=300` returned
+`SQLITE_CANTOPEN` before reaching the server. Keep the tested per-URL timeout,
+128 MiB response cap, malformed-extension rejection, and transport-diagnostic
+contracts in the local patch series.
 
-Some releases, including `v0.11.52`, keep `doltlite_remotesrv.c` in the native
-library but omit it from the published amalgamation. Both upgraders vendor that
-pristine sidecar. For Cargo builds with the `remote` feature, `build.rs` adds an
-amalgamation-compatible copy only under `OUT_DIR` and compiles the matching
-server-side TLS supplement; checked-in upstream sources remain unchanged.
+The pinned-source feature probes also confirmed that patches 0001-0010 retain
+behavior absent upstream, including remote URL updates, CBS locking and empty
+store initialization, named remote-server VFS selection, no-seed opens, the
+no-op push `/commit`, the 16 MiB HTTP upload batch, HTTP response limits, and
+transfer progress. Patch 0011 carries the Windows remote-server portability
+changes. Patch 0012 skips the optional clean-close marker for CBS-owned files
+after manifest publication. The evidence is recorded in
+[patches/README.md](patches/README.md).
+
+The current master keeps the remote-server implementation in separate internal
+header, server, and HTTP sidecar files. The upgrader vendors those pristine
+files. For Cargo builds with the `remote` feature, `build.rs` applies the local
+sidecar patches and appends an amalgamation-compatible copy only under `OUT_DIR`.
+It compiles the matching server-side TLS supplement; checked-in upstream sources
+remain unchanged.
 
 # Checks
 * new [error code(s)](https://sqlite.org/rescode.html)

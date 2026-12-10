@@ -27,9 +27,79 @@ To update DoltLite:
 matches. A failed build is an upgrade-review signal, not permission to silently
 skip a local change.
 
-## DoltLite master snapshot 2026-10-30
+## DoltLite master snapshot 2026-12-10
 
-The current pristine source is master commit
+The pristine source is pinned to master commit
+`8c6837530e472b64bf8610381d45c4283d637695`. Runtime checks against that exact
+snapshot found that upstream refreshes HTTP idle timeouts after successful
+reads and accepts valid chunked responses with binary payloads, chunk
+extensions, and trailers. Keep the local per-URL timeout, response-size,
+malformed-extension, and transport-diagnostic contracts. On loopback, a
+response that dripped one byte every 100 ms completed in 0.803 seconds under a
+500 ms environment idle timeout. A 750 ms stall returned SQLite `ERROR` after
+0.501 seconds. The Rust
+API expects `IOERR` for this phase. `http_idle_timeout_ms=300` returned
+`CANTOPEN` before any request reached the server.
+
+The feature probes show why patches `0001`-`0010` still apply:
+
+- `0001` and `0002` retain `dolt_remote('set-url', ...)` and its stored-URL
+  setter. Pristine upstream reports `unknown action: use add or remove`, and
+  the setter is absent.
+- `0003` retains CBS's graph-lock hooks. The pinned source has no exported
+  `sqlite3_doltlite_bcvfs_upload_lock` or unlock symbol.
+- `0004` lets a remote server use the selected VFS for access and ChunkStore
+  opens. A custom VFS owns virtual roots even when an alias matches a host
+  path. Native filesystem VFSes retain host directory, case, and inode checks.
+  `tests/remote_server.rs` covers native-root rejection and named VFS routing.
+- `0005` provides the CBS no-seed open flag. Pristine upstream seeded one
+  default branch with that flag. The local regression expects zero.
+- `0006` sends `/commit` after a successful no-op refs check. A pristine
+  repeated no-op push sent `GET /refs` and `PUT /refs-if`. The patched push
+  sequence also sent `POST /commit`.
+- `0007` initializes a valid empty CBS store. The native helper is absent
+  upstream. `tests/blockcachevfs_empty_store.rs` verifies initialization,
+  persistence, first remote push, and rejection of non-empty stores.
+- `0008` caps buffered HTTP upload batches at 16 MiB. A 23 MiB fixture sent
+  one 24,141,271-byte `POST /chunks` on pristine upstream. The patched push
+  sent 16,665,493-byte and 7,475,778-byte requests.
+- `0009` retains the 128 MiB response cap and strict chunk-extension and
+  trailer grammar. Upstream accepted four invalid cases: an encoded over-cap
+  response and three malformed extensions. The patch also retains
+  request-local idle timeouts and diagnostics, adaptive `/get-chunks` retries,
+  server limits, and push progress. Upstream's streaming HTTP reader and
+  verified `syncChunks` transfer path replace the former local chunk decoder
+  and duplicate push walker. The patch keeps strict framing bounds and progress
+  observers around those paths.
+- `0010` adds opt-in clone progress on the upstream clone walker. The former
+  duplicate clone walker is removed. Upstream has no clone observer.
+- `0011` ports the native server's worker, socket, and TLS setup to Windows.
+  The rebased patch passes Linux remote-server tests and MinGW clang syntax
+  checks for the server, TLS, and socket sources. The remote-server suite
+  passes 29 tests, including the named VFS namespace cases.
+- `0012` skips the optional clean-close root marker for CBS-owned files,
+  identified through the existing `BCV_FCNTL_FD` control. The marker could
+  append a dirty block after CBS published the manifest and make detach report
+  `SQLITE_BUSY` with `container has local changes`. WAL checkpointing and
+  zero-tail trimming remain enabled. GCS and S3 URI database creation and race
+  tests, S3 upload of an existing prefixed database, ambiguous-manifest
+  recovery, maximum GCS upload concurrency, and bounded shared-database
+  pressure with failed PUTs pass with this patch. The ordinary native VFS
+  returns
+  `SQLITE_NOTFOUND` with a null output for `BCV_FCNTL_FD`; a 0.38.26 database
+  reopened with its rows and history, accepted a new commit, and reopened with
+  both rows and commits.
+
+Two new trailer tests reject a space in a field name and a control byte in a
+field value. The pristine parser only checks for a colon. Both tests pass with
+the local parser delta.
+
+The HTTP behavior details above were measured on Linux with plaintext loopback.
+They do not establish TLS or Windows behavior.
+
+## Previous DoltLite master snapshot 2026-10-30
+
+That snapshot used master commit
 `ffa0eafa93ab695f7863703a2cdaaa3fb7663374`. Upstream now refreshes its HTTP
 inactivity deadline after successful reads; the existing 100 ms by eight byte
 progress fixture completed after about 0.8 seconds with a 500 ms timeout.
@@ -49,11 +119,12 @@ Keep each patch scoped to one source tree. A behavior may have coordinated
 parts in the DoltLite and CBS series; apply each series directly to its own
 staged source tree and document any dependency between them. The numbered core
 patches apply to `doltlite.c`; remote-server sidecar patches apply to the
-staged `doltlite_remotesrv.c` and `doltlite_remotesrv.h` files before the
-server is appended to the amalgamation. `0009` applies to the staged
-`doltlite.c`; the native TLS client transport and inactivity refresh come from
-upstream. `0011` owns the local Windows server and staged server-side TLS
-portability changes. Currently, `0001` and `0002` add
+staged server files before the server is appended to the amalgamation. The
+current source splits the server among `doltlite_remotesrv_int.h`,
+`doltlite_remotesrv.c`, and `doltlite_remotesrv_http.c`. `0009` applies to the
+staged `doltlite.c`; the native TLS client transport and inactivity refresh
+come from upstream. `0011` owns the local Windows server and staged
+server-side TLS portability changes. Currently, `0001` and `0002` add
 `dolt_remote('set-url', ...)`, `0003` adds the CBS upload lock hooks, and
 `0004-remote-server-vfs.patch` lets each native remote server select an
 optional named SQLite VFS while preserving the process default when omitted.
@@ -67,10 +138,14 @@ CBS DoltLite store without a SQL write that would create an unborn zero-tip
 branch. `0008-http-upload-batch-16mb.patch` reduces the maximum buffered HTTP
 upload batch from 32 MiB to 16 MiB.
 `0009-http-session-transfer-and-progress.patch` carries the remaining
-fork-specific HTTP behavior on the upstream master snapshot. It keeps the
-public RemoteServer limits at 64 MiB per chunk and 128 MiB per request, while a
-session-owned numeric IPv4 loopback server may accept a request up to the native
-signed-int bound (with 24 bytes reserved for Prolly hash and length framing).
+fork-specific HTTP behavior on the upstream master snapshot. Upstream's HTTP
+reader streams chunked bodies and its `syncChunks` path retains verified writes,
+leaf collection, resume, and locking. The former duplicate response decoder
+and push walker were removed. The patch preserves strict framing and size bounds,
+then observes transfer progress through the existing path. It keeps the public
+RemoteServer limits at 64 MiB per chunk and 128 MiB per request, while a
+session-owned numeric IPv4 loopback server may accept a request up to the
+native signed-int bound (with 24 bytes reserved for Prolly hash and length framing).
 The request URL option `http_idle_timeout_ms` is capped at five minutes and
 takes precedence over `DOLTLITE_HTTP_TIMEOUT_MS`; zero is accepted only for
 clear HTTP URLs with a numeric address in 127/8, as used by URI-backed session
@@ -83,19 +158,20 @@ chunk progress without changing public SQL or HTTP behavior. It plans reachable,
 destination-missing chunks while retaining hashes and lengths only, counts
 synchronous writes after success and HTTP writes after a complete successful
 batch, retries oversized `/get-chunks` reads with smaller ranges after HTTP 413
-or the fixed 128 MiB response limit, and decodes strict HTTP/1.1 chunked bodies
-with bounded extensions, trailers, and encoded/decoded sizes. A single chunk
-that exceeds the limit remains an error, and the final chunk is recognized on a
-keepalive connection without waiting for EOF.
+or the fixed 128 MiB response limit. Response bodies use upstream's streaming
+chunk reader with local extension, trailer, and encoded/decoded size checks.
+A single chunk that exceeds the limit remains an error. The upstream reader
+recognizes the final chunk on a keepalive connection without waiting for EOF.
 
-`0010-clone-progress.patch` adds an opt-in connection-scoped callback for
-full `dolt_clone` progress. It reports clone start, cumulative verified chunk
-transfers and client-local reuse, finalization, and successful completion. It
-does not scan the source graph for totals or percentages, so observed clones
-make no extra source payload reads for planning. When a destination chunk is
-already present, the observed traversal reads it locally to find any missing
-descendants and count reuse. Clones without an observer keep the existing
-transfer path, and lazy clones reject an active full-clone observer.
+`0010-clone-progress.patch` adds an opt-in connection-scoped callback to the
+upstream clone walker. The former duplicate clone walker was removed. The
+observer reports clone start, cumulative verified chunk transfers and
+client-local reuse, finalization, and successful completion. It does not scan
+the source graph for totals or percentages, so observed clones make no extra
+source payload reads for planning. When a destination chunk is already present,
+the existing traversal verifies it locally to find missing descendants and
+count reuse. Clones without an observer keep the existing transfer path, and
+lazy clones reject an active full-clone observer.
 Patches under `blockcachevfs/` apply only to the staged CBS sources; patches in
 this directory apply only to DoltLite sources.
 
@@ -208,22 +284,22 @@ provides the separate logical chunk plan and callback; these CBS edits apply
 only to build.rs's OUT_DIR copy and remain separate from the pristine vendored
 CBS tree.
 
-`0011-remoteserver-windows-portability.patch` is based on DoltLite v0.50.15
-after patches 0001-0010, including clone progress, and enables the native
-RemoteServer on Windows and supplies matching Win32 and POSIX worker-thread,
-mutex, condition-variable, socket, polling, timeout, and shutdown primitives.
-Windows server sockets retain the full `SOCKET` width. The embedded and staged Mbed
-TLS network initializers use `INIT_ONCE` for Winsock startup. The patch stages
-one Mbed TLS configuration for the amalgamation and TLS sidecar, enables the
-actual TLS 1.2/1.3 server and threading implementations, and uses alternate
-mutex hooks to protect shared TLS 1.3/PSA state and the server DRBG. Server TLS
-uses namespaced connection functions so its opaque connection layout stays
-local to the TLS translation unit. Workers send TLS close-notify while their
-sockets are still tracked; final cleanup then only frees and closes the
-connection after stop can no longer race a reused handle. The build stages the
-Mbed TLS socket source so the same startup fix applies to the non-amalgamated
-fallback. Windows server sockets use nonblocking I/O with bounded readiness
-waits because `shutdown()` does not cancel a receive already in progress; each
-wait checks the server stop state while the worker retains final socket-close
-ownership. This keeps partial HTTP and TLS handshakes from delaying server
-shutdown without shortening the configured request-idle timeout.
+`0011-remoteserver-windows-portability.patch` is based on DoltLite master
+`8c6837530e472b64bf8610381d45c4283d637695` after patches 0001-0010, including
+clone progress, and enables the native RemoteServer on Windows. The POSIX
+build reuses upstream `doltlitePoll`, `doltlitePollUntil`, socket
+timeout/blocking/shutdown helpers, and pthread worker/lock primitives through
+the portability adapters. Local platform changes add full-width Windows
+sockets, Win32 workers and locks, and once-only Winsock startup. Windows I/O
+uses stop-aware nonblocking waits because `shutdown()` does not cancel a
+receive already in progress. The TLS client and server retain separate
+connection types and share one once-only Mbed TLS alternate-lock initialization.
+The patch stages one Mbed TLS configuration for the amalgamation and TLS
+sidecar, enables the TLS 1.2/1.3 server and threading implementations, and uses
+alternate mutex hooks to protect shared TLS 1.3/PSA state and the server DRBG.
+Workers send TLS close-notify while their sockets are still tracked; final
+cleanup then only frees and closes the connection after stop can no longer race
+a reused handle. Each Windows readiness wait checks the server stop state while
+the worker retains final socket-close ownership. This keeps partial HTTP and
+TLS handshakes from delaying server shutdown without shortening the configured
+request-idle timeout.

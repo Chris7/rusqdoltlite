@@ -1,17 +1,16 @@
-Subject: [PATCH] Make the remote server portable across Windows and TLS threads
-Base: DoltLite master ffa0eafa93ab695f7863703a2cdaaa3fb7663374 with patches 0001-0010
+Subject: [PATCH] Keep the remote server portable with native Windows sockets
+Base: DoltLite 8c6837530e472b64bf8610381d45c4283d637695 with patches 0001-0010
 
-Use full-width Windows sockets, once-only Winsock startup, and native Windows
-locks and worker threads. Keep server TLS connections separate from embedded
-client connections, initialize shared Mbed TLS threading, and use stop-aware
-nonblocking socket waits on Windows. Preserve upstream pending-connection,
-request-body-budget, timeout, and rollback flow.
+Keep server sockets at native Win32 SOCKET width, provide Windows worker
+threads and locks, and give TLS server connections a separate socket type.
+Use upstream POSIX networking helpers where their behavior matches, with
+stop-aware worker I/O and shared once-only Mbed TLS alternate lock setup.
 
 diff --git a/doltlite.c b/doltlite.c
-index d991baf..ce33a3e 100644
+index 8bbe68b..fffaa6e 100644
 --- a/doltlite.c
 +++ b/doltlite.c
-@@ -24785,14 +24785,20 @@ static inline int doltliteSocketSetTimeout(int fd, int timeoutMs) {
+@@ -25471,14 +25471,20 @@ static inline int doltliteSocketSetTimeout(int fd, int timeoutMs) {
    return rc1 == 0 && rc2 == 0 ? 0 : 1;
  }
  
@@ -39,7 +38,7 @@ index d991baf..ce33a3e 100644
  }
  
  #else
-@@ -302027,6 +302033,9 @@ int ed25519_verify(const unsigned char *signature, const unsigned char *message,
+@@ -314529,6 +314535,9 @@ int ed25519_verify(const unsigned char *signature, const unsigned char *message,
  
  /************** End of mbedtls_config.h **************************************/
  /************** Begin file doltlite_mbedtls_config.h *************************/
@@ -49,7 +48,7 @@ index d991baf..ce33a3e 100644
  #ifndef DOLTLITE_MBEDTLS_CONFIG_H
  #define DOLTLITE_MBEDTLS_CONFIG_H
  
-@@ -302057,7 +302066,7 @@ int ed25519_verify(const unsigned char *signature, const unsigned char *message,
+@@ -314579,7 +314588,7 @@ int ed25519_verify(const unsigned char *signature, const unsigned char *message,
  #undef MBEDTLS_X509_CRT_WRITE_C
  
  #endif
@@ -58,7 +57,7 @@ index d991baf..ce33a3e 100644
  /************** End of doltlite_mbedtls_config.h *****************************/
  /************** Continuing where we left off in build_info.h *****************/
  #else
-@@ -418701,7 +418710,16 @@ void mbedtls_net_free(mbedtls_net_context *ctx);
+@@ -431223,7 +431232,16 @@ void mbedtls_net_free(mbedtls_net_context *ctx);
  #define write(fd, buf, len)       send(fd, (char *) (buf), (int) (len), 0)
  #define close(fd)               closesocket(fd)
  
@@ -76,7 +75,7 @@ index d991baf..ce33a3e 100644
  
  #else /* ( _WIN32 || _WIN32_WCE ) && !EFIX64 && !EFI32 */
  
-@@ -418744,14 +418762,9 @@ static int net_prepare(void)
+@@ -431266,14 +431284,9 @@ static int net_prepare(void)
  {
  #if (defined(_WIN32) || defined(_WIN32_WCE)) && !defined(EFIX64) && \
      !defined(EFI32)
@@ -94,7 +93,7 @@ index d991baf..ce33a3e 100644
      }
  #else
  #if !defined(EFIX64) && !defined(EFI32)
-@@ -477769,6 +477782,8 @@ int doltliteConnTimeoutRemaining(DoltliteConn*);
+@@ -491140,6 +491153,8 @@ int doltliteConnIsStale(DoltliteConn *conn);
  
  void doltliteConnClose(DoltliteConn *conn);
  
@@ -103,7 +102,7 @@ index d991baf..ce33a3e 100644
  #if 0
  }
  #endif
-@@ -477930,6 +477945,12 @@ DoltliteConn *doltliteConnOpenTimeout(
+@@ -491374,6 +491389,12 @@ DoltliteConn *doltliteConnOpenTimeout(
    int ret;
  
    if (!c) return NULL;
@@ -116,67 +115,6 @@ index d991baf..ce33a3e 100644
    memset(c, 0, sizeof(*c));
    c->useTls = useTls;
    c->ownsConf = 1;
-@@ -478080,6 +478101,60 @@ void doltliteConnClose(DoltliteConn *c) {
-   sqlite3_free(c);
- }
- 
-+#ifdef MBEDTLS_THREADING_ALT
-+#include "doltlite_thread.h"
-+
-+static void doltliteMbedtlsMutexInit(mbedtls_threading_mutex_t *mutex) {
-+  (void)doltliteMutexInit(mutex);
-+}
-+static void doltliteMbedtlsMutexFree(mbedtls_threading_mutex_t *mutex) {
-+  doltliteMutexDestroy(mutex);
-+}
-+static int doltliteMbedtlsMutexLock(mbedtls_threading_mutex_t *mutex) {
-+  if (!mutex) return MBEDTLS_ERR_THREADING_BAD_INPUT_DATA;
-+  return doltliteMutexLock(mutex) == 0 ? 0 : MBEDTLS_ERR_THREADING_MUTEX_ERROR;
-+}
-+static int doltliteMbedtlsMutexUnlock(mbedtls_threading_mutex_t *mutex) {
-+  if (!mutex) return MBEDTLS_ERR_THREADING_BAD_INPUT_DATA;
-+  return doltliteMutexUnlock(mutex) == 0 ? 0 : MBEDTLS_ERR_THREADING_MUTEX_ERROR;
-+}
-+
-+#ifdef _WIN32
-+static INIT_ONCE doltliteMbedtlsThreadingOnce = INIT_ONCE_STATIC_INIT;
-+static BOOL CALLBACK doltliteInitializeMbedtlsThreading(
-+  PINIT_ONCE once, PVOID parameter, PVOID *context
-+){
-+  (void)once;
-+  (void)parameter;
-+  (void)context;
-+  mbedtls_threading_set_alt(doltliteMbedtlsMutexInit,
-+                            doltliteMbedtlsMutexFree,
-+                            doltliteMbedtlsMutexLock,
-+                            doltliteMbedtlsMutexUnlock);
-+  return TRUE;
-+}
-+int doltliteMbedtlsThreadingInit(void) {
-+  return InitOnceExecuteOnce(&doltliteMbedtlsThreadingOnce,
-+                             doltliteInitializeMbedtlsThreading,
-+                             NULL, NULL) ? 0 : 1;
-+}
-+#else
-+static pthread_once_t doltliteMbedtlsThreadingOnce = PTHREAD_ONCE_INIT;
-+static void doltliteInitializeMbedtlsThreading(void) {
-+  mbedtls_threading_set_alt(doltliteMbedtlsMutexInit,
-+                            doltliteMbedtlsMutexFree,
-+                            doltliteMbedtlsMutexLock,
-+                            doltliteMbedtlsMutexUnlock);
-+}
-+int doltliteMbedtlsThreadingInit(void) {
-+  return pthread_once(&doltliteMbedtlsThreadingOnce,
-+                      doltliteInitializeMbedtlsThreading);
-+}
-+#endif
-+#else
-+int doltliteMbedtlsThreadingInit(void) { return 0; }
-+#endif
-+
- #ifndef DOLTLITE_AUTH_CLIENT_ONLY
- DoltliteTlsServer *doltliteTlsServerNew(const char *certFile, const char *keyFile) {
-   DoltliteTlsServer *s = (DoltliteTlsServer *)sqlite3_malloc((int)sizeof(*s));
 diff --git a/doltlite_mbedtls_config.h b/doltlite_mbedtls_config.h
 new file mode 100644
 index 0000000..c7052fd
@@ -223,9 +161,20 @@ index 0000000..c7052fd
 +
 +#endif /* DOLTLITE_MBEDTLS_CONFIG_H */
 diff --git a/doltlite_net.h b/doltlite_net.h
-index 4d19717..dce2b1a 100644
+index 2933d3e..6c98b8e 100644
 --- a/doltlite_net.h
 +++ b/doltlite_net.h
+@@ -5,8 +5,8 @@
+ #include <string.h>
+ #include <time.h>
+ 
+-/* Socket shim for tls and remotesrv. int handles match mbedtls_net_context
+- * fd on Windows. */
++/* Client TLS uses Mbed TLS int descriptors. The server uses
++ * doltlite_server_socket.h to retain native Win32 SOCKET width. */
+ 
+ #ifdef _WIN32
+ 
 @@ -32,14 +32,20 @@ static inline int doltliteSocketSetTimeout(int fd, int timeoutMs) {
    return rc1 == 0 && rc2 == 0 ? 0 : 1;
  }
@@ -255,269 +204,49 @@ index 4d19717..dce2b1a 100644
  
  #else
 diff --git a/doltlite_remotesrv.c b/doltlite_remotesrv.c
-index e5a4366..c161f05 100644
+index fbcf344..b254dd7 100644
 --- a/doltlite_remotesrv.c
 +++ b/doltlite_remotesrv.c
-@@ -8,6 +8,8 @@
- #include "doltlite_remote.h"
- #include "doltlite_commit.h"
- #include "doltlite_tls.h"
-+#include "doltlite_thread.h"
-+#include "doltlite_server_socket.h"
- #include "doltlite_creds.h"
- #include "doltlite_parse.h"
- 
-@@ -21,7 +23,6 @@
- int doltliteServerPort(DoltliteServer *s){ (void)s; return 0; }
- #else
- #include "doltlite_net.h"
--#include <pthread.h>
- #include <errno.h>
- 
- /* Workers run only after the request has arrived. Idle connections
-@@ -39,8 +40,8 @@ typedef struct RemoteDbHandle RemoteDbHandle;
- typedef struct PendingConn PendingConn;
- 
- struct ServerJob {
--  int fd;
--  DoltliteConn *conn;
-+  doltlite_server_socket_t fd;
-+  DoltliteServerConn *conn;
-   char *zPrefix;
-   int nPrefix;
-   int nHeader;
-@@ -52,8 +53,8 @@ struct ServerJob {
- 
- /* Request bytes collected before a worker is taken. conn is set for TLS. */
- struct PendingConn {
--  int fd;
--  DoltliteConn *conn;
-+  doltlite_server_socket_t fd;
-+  DoltliteServerConn *conn;
-   i64 startMs;
-   char aBuf[MAX_HEADER_SIZE];
-   int nBuf;
-@@ -83,28 +84,28 @@ struct RemoteDbHandle {
-   int bWritable;
-   int nReservations;
-   i64 lastUseMs;
--  pthread_mutex_t mu;
-+  DoltliteMutex mu;
-   int muInit;
-   RemoteDbHandle *pNext;
- };
- 
- struct DoltliteServer {
--  int listenFd;
-+  doltlite_server_socket_t listenFd;
-   int port;
-   int running;
-   char *zDir;
--  pthread_t thread;
--  pthread_t workers[SERVER_WORKERS];
-+  DoltliteThread thread;
-+  DoltliteThread workers[SERVER_WORKERS];
-   DoltliteWorkerArg workerArgs[SERVER_WORKERS];
-   int nWorkers;
--  pthread_mutex_t mutex;
--  pthread_cond_t workReady;
-+  DoltliteMutex mutex;
-+  DoltliteCond workReady;
-   int mutexInit;
-   int condInit;
-   struct ServerJob queue[SERVER_QUEUE_SIZE];
-   int queueHead;
-   int nQueue;
--  int activeFd[SERVER_WORKERS];
-+  doltlite_server_socket_t activeFd[SERVER_WORKERS];
-   int timeoutMs;
-   int bSessionLoopbackTransfer;
-   int maxRequestBytes;
-@@ -172,7 +173,7 @@ static int remotesrvPendingAdd(const void *p, int n){
- }
- 
- static void sendResponseEx(
--  DoltliteConn *fd,
-+  DoltliteServerConn *fd,
-   int status,
-   const char *zStatus,
-   const char *zContentType,
-@@ -206,24 +207,24 @@ static void sendResponseEx(
+@@ -39,9 +39,9 @@ static void remoteDbHandleCloseStore(DoltliteServer *pSrv, RemoteDbHandle *h){
+   }
+ #ifndef _WIN32
+   if( pSrv ){
+-    pthread_mutex_lock(&pSrv->mutex);
++    doltliteMutexLock(&pSrv->mutex);
+     h->hasIno = 0;
+-    pthread_mutex_unlock(&pSrv->mutex);
++    doltliteMutexUnlock(&pSrv->mutex);
+   }else{
+     h->hasIno = 0;
+   }
+@@ -78,7 +78,7 @@ static int remoteDbHandleOpenStore(
+     {
+       struct stat st;
+       int hasIno = pSrv->bHostFilesystem && (stat(zPath, &st)==0);
+-      pthread_mutex_lock(&pSrv->mutex);
++      doltliteMutexLock(&pSrv->mutex);
+       if( hasIno ){
+         h->dev = st.st_dev;
+         h->ino = st.st_ino;
+@@ -86,7 +86,7 @@ static int remoteDbHandleOpenStore(
+       }else{
+         h->hasIno = 0;
+       }
+-      pthread_mutex_unlock(&pSrv->mutex);
++      doltliteMutexUnlock(&pSrv->mutex);
      }
-     return;
-   }
--  if( doltliteConnWriteAll(fd, zHeader, nHeader)!=0 ) return;
-+  if( doltliteServerConnWriteAll(fd, zHeader, nHeader)!=0 ) return;
-   if( pBody && nBody>0 ){
--    doltliteConnWriteAll(fd, pBody, nBody);
-+    doltliteServerConnWriteAll(fd, pBody, nBody);
-   }
- }
- 
--static void sendResponse(DoltliteConn *fd, int status, const char *zStatus,
-+static void sendResponse(DoltliteServerConn *fd, int status, const char *zStatus,
-                          const u8 *pBody, int nBody){
-   sendResponseEx(fd, status, zStatus, 0, pBody, nBody);
- }
- 
--static void sendOk(DoltliteConn *fd, const u8 *pBody, int nBody){
-+static void sendOk(DoltliteServerConn *fd, const u8 *pBody, int nBody){
-   sendResponse(fd, 200, "OK", pBody, nBody);
- }
- 
- /* Structured error body: {"code","sqlite","message"}. */
- static void sendStructuredError(
--  DoltliteConn *fd,
-+  DoltliteServerConn *fd,
-   int httpStatus,
-   const char *zHttpReason,
-   const char *zCode,
-@@ -243,17 +244,17 @@ static void sendStructuredError(
-                  (const u8*)zBody, nBody);
- }
- 
--static void sendNotFound(DoltliteConn *fd){
-+static void sendNotFound(DoltliteServerConn *fd){
-   sendStructuredError(fd, 404, "Not Found", "not_found", SQLITE_NOTFOUND,
-                       "not found");
- }
- 
--static void sendBadRequest(DoltliteConn *fd){
-+static void sendBadRequest(DoltliteServerConn *fd){
-   sendStructuredError(fd, 400, "Bad Request", "bad_request", SQLITE_ERROR,
-                       "bad request");
- }
- 
--static void sendSqliteError(DoltliteConn *fd, int rc){
-+static void sendSqliteError(DoltliteServerConn *fd, int rc){
-   switch( rc ){
-     case SQLITE_LOCKED:
-       sendStructuredError(fd, 409, "Conflict", "working_set", rc,
-@@ -311,12 +312,12 @@ static void sendSqliteError(DoltliteConn *fd, int rc){
-   }
- }
- 
--static void sendPayloadTooLarge(DoltliteConn *fd){
-+static void sendPayloadTooLarge(DoltliteServerConn *fd){
-   sendStructuredError(fd, 413, "Payload Too Large", "toobig", SQLITE_TOOBIG,
-                       "payload too large");
- }
- 
--static void sendUnauthorized(DoltliteConn *fd){
-+static void sendUnauthorized(DoltliteServerConn *fd){
-   sendStructuredError(fd, 401, "Unauthorized", "unauthorized", SQLITE_AUTH,
-                       "unauthorized");
- }
-@@ -353,9 +354,7 @@ static int remoteSrvCommitPending(ChunkStore *pStore){
- #define SERVER_BODY_BUFFER_MAX   ((i64)MAX_REQUEST_BYTES_MAX)
- 
- static i64 monotonicMs(void){
--  struct timespec ts;
--  clock_gettime(CLOCK_MONOTONIC, &ts);
--  return (i64)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
-+  return (i64)doltliteMonotonicMs();
- }
- 
- /* Grow *pp to need bytes, capped by the caller's protocol limit. */
-@@ -604,14 +603,14 @@ int doltliteRemoteSrvResolveRootForTest(
-   return remoteSrvResolveRoot(pStore, pRoot);
- }
- 
--static void handleGetRoot(ChunkStore *pStore, DoltliteConn *fd){
-+static void handleGetRoot(ChunkStore *pStore, DoltliteServerConn *fd){
-   ProllyHash root;
-   int rc = remoteSrvResolveRoot(pStore, &root);
-   if( rc==SQLITE_OK ) sendOk(fd, root.data, PROLLY_HASH_SIZE);
-   else sendSqliteError(fd, rc);
- }
- 
--static void handleHasChunks(ChunkStore *pStore, DoltliteConn *fd,
-+static void handleHasChunks(ChunkStore *pStore, DoltliteServerConn *fd,
-                             const u8 *pBody, int nBody){
-   int nHashes;
-   u8 *aResult;
-@@ -652,7 +651,7 @@ static void handleHasChunks(ChunkStore *pStore, DoltliteConn *fd,
- 
- /* Body is N concatenated hashes; reply is per-hash [u32be len][bytes],
- ** 0xFFFFFFFF if absent. Capped at MAX_RESPONSE_BYTES (413). */
--static void handleGetChunks(ChunkStore *pStore, DoltliteConn *fd,
-+static void handleGetChunks(ChunkStore *pStore, DoltliteServerConn *fd,
-                             const u8 *pBody, int nBody){
-   int nHashes, i, j, rc = SQLITE_OK;
-   int bTooLarge = 0;
-@@ -709,7 +708,7 @@ get_chunks_done:
-   sqlite3_free(pOut);
- }
- 
--static void handleGetChunk(ChunkStore *pStore, DoltliteConn *fd, const char *zHexHash){
-+static void handleGetChunk(ChunkStore *pStore, DoltliteServerConn *fd, const char *zHexHash){
-   ProllyHash hash;
-   u8 *pData = 0;
-   int nData = 0;
-@@ -805,7 +804,7 @@ static int remoteSrvStoreChunkBatch(ChunkStore *pStore,
- }
- 
- static void handlePostChunks(DoltliteServer *pSrv, ChunkStore *pStore,
--                             DoltliteConn *fd, const u8 *pBody, int nBody){
-+                             DoltliteServerConn *fd, const u8 *pBody, int nBody){
-   int rc = remoteSrvStoreChunkBatchWithLimit(
-       pStore, pBody, nBody, pSrv->maxChunkBytes
-   );
-@@ -821,7 +820,7 @@ static void handlePostChunks(DoltliteServer *pSrv, ChunkStore *pStore,
-   sendOk(fd, 0, 0);
- }
- 
--static void handleGetRefs(ChunkStore *pStore, DoltliteConn *fd){
-+static void handleGetRefs(ChunkStore *pStore, DoltliteServerConn *fd){
-   u8 *pData = 0;
-   int nData = 0;
-   int rc;
-@@ -963,7 +962,7 @@ static int remoteSrvParseRefsPrefix(
- 
- /* 409 + BUSY_SNAPSHOT keeps older clients retrying; the code tells newer
- ** ones to rescan below chunks this server already holds. */
--static void remoteSrvSendRefsError(DoltliteConn *fd, int rc, int bMissing){
-+static void remoteSrvSendRefsError(DoltliteServerConn *fd, int rc, int bMissing){
-   if( rc==SQLITE_BUSY_SNAPSHOT && bMissing ){
-     sendStructuredError(fd, 409, "Conflict", "missing_chunks", rc,
-                         "remote is missing chunks of the pushed history; "
-@@ -973,7 +972,7 @@ static void remoteSrvSendRefsError(DoltliteConn *fd, int rc, int bMissing){
-   sendSqliteError(fd, rc);
- }
- 
--static void handlePutRefs(ChunkStore *pStore, DoltliteConn *fd,
-+static void handlePutRefs(ChunkStore *pStore, DoltliteServerConn *fd,
-                           const u8 *pBody, int nBody){
-   int bMissing = 0;
-   char *zBranch = 0;
-@@ -1000,7 +999,7 @@ static void handlePutRefs(ChunkStore *pStore, DoltliteConn *fd,
-   sendOk(fd, 0, 0);
- }
- 
--static void handlePutRefsIf(ChunkStore *pStore, DoltliteConn *fd,
-+static void handlePutRefsIf(ChunkStore *pStore, DoltliteServerConn *fd,
-                             const u8 *pBody, int nBody){
-   int bMissing = 0;
-   ProllyHash expectedRefsHash;
-@@ -1066,7 +1065,7 @@ int doltliteRemoteSrvApplyRefsForTest(
-   return remoteSrvCommitPending(pStore);
- }
- 
--static void handleCommit(ChunkStore *pStore, DoltliteConn *fd){
-+static void handleCommit(ChunkStore *pStore, DoltliteServerConn *fd){
-   int rc;
- 
-   rc = remoteSrvPersistRefs(pStore);
-@@ -1114,7 +1113,7 @@ static void remoteDbHandleFree(RemoteDbHandle *h){
+ #else
+     (void)pSrv;
+@@ -99,7 +99,7 @@ static void remoteDbHandleFree(RemoteDbHandle *h){
    if( !h ) return;
-   remoteDbHandleCloseStore(h);
+   remoteDbHandleCloseStore(0, h);
    if( h->muInit ){
 -    pthread_mutex_destroy(&h->mu);
 +    doltliteMutexDestroy(&h->mu);
      h->muInit = 0;
    }
    sqlite3_free(h->zPath);
-@@ -1142,21 +1141,21 @@ static void remoteDbCacheEvictOne(DoltliteServer *pSrv){
+@@ -127,21 +127,21 @@ static void remoteDbCacheEvictOne(DoltliteServer *pSrv){
  
    for(h=pSrv->pDbCache; h; pPrev=h, h=h->pNext){
      if( h->nReservations>0 ) continue;
@@ -543,16 +272,16 @@ index e5a4366..c161f05 100644
    remoteDbHandleFree(pBest);
  }
  
-@@ -1171,7 +1170,7 @@ static int remoteDbAcquire(
-   int rc;
+@@ -161,7 +161,7 @@ int remoteDbAcquire(
+ #endif
  
    *ppOut = 0;
 -  pthread_mutex_lock(&pSrv->mutex);
 +  doltliteMutexLock(&pSrv->mutex);
    for(h=pSrv->pDbCache; h; h=h->pNext){
      if( strcmp(h->zPath, zPath)==0 ) break;
-   }
-@@ -1183,15 +1182,15 @@ static int remoteDbAcquire(
+     if( pSrv->bCaseInsensitive && sqlite3_stricmp(h->zPath, zPath)==0 ) break;
+@@ -185,15 +185,15 @@ int remoteDbAcquire(
      }
      h = (RemoteDbHandle*)sqlite3_malloc(sizeof(*h));
      if( !h ){
@@ -570,8 +299,8 @@ index e5a4366..c161f05 100644
 +      doltliteMutexUnlock(&pSrv->mutex);
        return SQLITE_NOMEM;
      }
-     h->muInit = 1;
-@@ -1200,9 +1199,9 @@ static int remoteDbAcquire(
+ #ifndef _WIN32
+@@ -209,9 +209,9 @@ int remoteDbAcquire(
      pSrv->nDbCache++;
    }
    h->nReservations++;
@@ -580,12 +309,12 @@ index e5a4366..c161f05 100644
  
 -  pthread_mutex_lock(&h->mu);
 +  doltliteMutexLock(&h->mu);
-   h->lastUseMs = monotonicMs();
+   h->lastUseMs = doltliteMonotonicMs();
  
    /* Drop any leftover staging from a failed prior request before refresh. */
-@@ -1246,10 +1245,10 @@ acquire_error:
+@@ -255,10 +255,10 @@ acquire_error:
  #if SQLITE_OS_WIN
-   remoteDbHandleCloseStore(h);
+   remoteDbHandleCloseStore(pSrv, h);
  #endif
 -  pthread_mutex_unlock(&h->mu);
 -  pthread_mutex_lock(&pSrv->mutex);
@@ -597,9 +326,9 @@ index e5a4366..c161f05 100644
    return rc;
  }
  
-@@ -1263,15 +1262,15 @@ static void remoteDbRelease(DoltliteServer *pSrv, RemoteDbHandle *h){
+@@ -272,56 +272,68 @@ void remoteDbRelease(DoltliteServer *pSrv, RemoteDbHandle *h){
    /* An idle open handle prevents a Windows peer from replacing the file. */
-   remoteDbHandleCloseStore(h);
+   remoteDbHandleCloseStore(pSrv, h);
  #endif
 -  pthread_mutex_unlock(&h->mu);
 -  pthread_mutex_lock(&pSrv->mutex);
@@ -610,29 +339,16 @@ index e5a4366..c161f05 100644
 +  doltliteMutexUnlock(&pSrv->mutex);
  }
  
- static void handleRequest(
-   DoltliteServer *pSrv,
--  DoltliteConn *fd,
-+  DoltliteServerConn *fd,
-   char *zPrefix,
-   int nPrefix,
-   int nHeader,
-@@ -1395,50 +1394,61 @@ static void handleRequest(
-     sqlite3_free(pending.pMsg);
-     sendSqliteError(fd, SQLITE_NOMEM);
-   }else if( pending.pMsg && pending.nMsg>0 ){
--    doltliteConnWriteAll(fd, pending.pMsg, pending.nMsg);
-+    doltliteServerConnWriteAll(fd, pending.pMsg, pending.nMsg);
-     sqlite3_free(pending.pMsg);
-   }
- }
- 
  static void serverCleanup(DoltliteServer *pSrv);
-+static int serverIsRunning(DoltliteServer *pSrv);
  
 -static void *serverWorkerEntry(void *pArg){
-+static int serverStopRequested(void *pContext){
-+  return !serverIsRunning((DoltliteServer*)pContext);
++static int serverStopRequested(void *pArg){
++  DoltliteServer *pSrv = (DoltliteServer*)pArg;
++  int stop;
++  doltliteMutexLock(&pSrv->mutex);
++  stop = !pSrv->running;
++  doltliteMutexUnlock(&pSrv->mutex);
++  return stop;
 +}
 +
 +DOLTLITE_THREAD_ENTRY(serverWorkerEntry){
@@ -663,15 +379,15 @@ index e5a4366..c161f05 100644
 +    doltliteMutexUnlock(&pSrv->mutex);
  
 -    conn = job.conn ? job.conn : doltliteConnFromFd(job.fd);
-+    conn = job.conn ? job.conn
-+                    : doltliteServerConnFromSocket(
-+                          job.fd, pSrv->timeoutMs, serverStopRequested, pSrv);
++    conn = job.conn ? job.conn : doltliteServerConnFromSocket(
++        job.fd, pSrv->timeoutMs, serverStopRequested, pSrv);
      if( conn ){
 +      doltliteServerConnConfigureWorker(
 +          conn, pSrv->timeoutMs, serverStopRequested, pSrv);
+       remotesrvCurrent = pSrv;
        handleRequest(pSrv, conn, job.zPrefix, job.nPrefix, job.nHeader,
                      job.pBody, job.nBody, job.requestStatus);
--      doltliteConnClose(conn);
+       remotesrvCurrent = 0;
 +      doltliteServerConnCloseNotify(conn);
      }
      sqlite3_free(job.zPrefix);
@@ -684,6 +400,10 @@ index e5a4366..c161f05 100644
 -    pthread_mutex_unlock(&pSrv->mutex);
 +    pSrv->activeFd[pWorker->index] = DOLTLITE_SERVER_INVALID_SOCKET;
 +    doltliteMutexUnlock(&pSrv->mutex);
+ 
+-    if( conn ){
+-      doltliteConnClose(conn);
+-    }
 +    if( conn ) doltliteServerConnClose(conn);
 +    else doltliteServerSocketClose(job.fd);
    }
@@ -692,14 +412,14 @@ index e5a4366..c161f05 100644
  }
  
  static int serverStartWorkers(DoltliteServer *pSrv){
-@@ -1446,14 +1456,14 @@ static int serverStartWorkers(DoltliteServer *pSrv){
+@@ -329,14 +341,13 @@ static int serverStartWorkers(DoltliteServer *pSrv){
    for(i=0; i<SERVER_WORKERS; i++){
      pSrv->workerArgs[i].pSrv = pSrv;
      pSrv->workerArgs[i].index = i;
 -    if( pthread_create(&pSrv->workers[i], 0, serverWorkerEntry,
-+    if( doltliteThreadCreate(&pSrv->workers[i], serverWorkerEntry,
-                        &pSrv->workerArgs[i])!=0 ){
+-                       &pSrv->workerArgs[i])!=0 ){
 -      pthread_mutex_lock(&pSrv->mutex);
++    if( doltliteThreadCreate(&pSrv->workers[i], serverWorkerEntry, &pSrv->workerArgs[i])!=0 ){
 +      doltliteMutexLock(&pSrv->mutex);
        pSrv->running = 0;
 -      pthread_cond_broadcast(&pSrv->workReady);
@@ -712,7 +432,7 @@ index e5a4366..c161f05 100644
        }
        return SQLITE_ERROR;
      }
-@@ -1464,43 +1474,43 @@ static int serverStartWorkers(DoltliteServer *pSrv){
+@@ -347,43 +358,43 @@ static int serverStartWorkers(DoltliteServer *pSrv){
  
  static void serverRequestStop(DoltliteServer *pSrv){
    int i;
@@ -734,8 +454,7 @@ index e5a4366..c161f05 100644
      sqlite3_free(job.pBody);
      pSrv->nBodyAlloc -= job.nBodyAlloc;
    }
--  /* shutdown() wakes blocking I/O without descriptor reuse. */
-+  /* shutdown() interrupts worker I/O without closing a tracked descriptor. */
+   /* shutdown() wakes blocking I/O without descriptor reuse. */
    for(i=0; i<pSrv->nWorkers; i++){
 -    if( pSrv->activeFd[i]>=0 ){
 -      doltliteShutdownSocket(pSrv->activeFd[i]);
@@ -768,7 +487,7 @@ index e5a4366..c161f05 100644
    return running;
  }
  
-@@ -1516,14 +1526,14 @@ static char *dupStr(const char *z){
+@@ -436,7 +447,7 @@ static int remoteSrvIsDirectory(const char *zDir){
  
  static int serverInit(DoltliteServer *pSrv, const DoltliteServeOpts *o){
    struct sockaddr_in addr;
@@ -777,62 +496,70 @@ index e5a4366..c161f05 100644
    struct in_addr bindIn;
    int opt = 1;
    int i;
-   const char *zBindAddr = o->zBindAddr;
+@@ -446,7 +457,7 @@ static int serverInit(DoltliteServer *pSrv, const DoltliteServeOpts *o){
+   int hasKey;
  
    memset(pSrv, 0, sizeof(*pSrv));
 -  pSrv->listenFd = -1;
 +  pSrv->listenFd = DOLTLITE_SERVER_INVALID_SOCKET;
+   if( !o || !o->zDir || !o->zDir[0] ) return SQLITE_ERROR;
    if( o->bSessionLoopbackTransfer!=0 && o->bSessionLoopbackTransfer!=1 ){
      return SQLITE_MISUSE;
+@@ -485,18 +496,19 @@ static int serverInit(DoltliteServer *pSrv, const DoltliteServeOpts *o){
+       pSrv->nRespBufferMax = (i64)nVal;
+     }
    }
-@@ -1534,10 +1544,10 @@ static int serverInit(DoltliteServer *pSrv, const DoltliteServeOpts *o){
-   if( !pSrv->pVfs ) return SQLITE_ERROR;
-   pSrv->timeoutMs = o->timeoutMs>0 ? o->timeoutMs
-                                    : SERVER_DEFAULT_TIMEOUT_MS;
 -  for(i=0; i<SERVER_WORKERS; i++) pSrv->activeFd[i] = -1;
 -  if( pthread_mutex_init(&pSrv->mutex, 0)!=0 ) return SQLITE_ERROR;
 +  for(i=0; i<SERVER_WORKERS; i++) pSrv->activeFd[i] = DOLTLITE_SERVER_INVALID_SOCKET;
 +  if( doltliteMutexInit(&pSrv->mutex)!=0 ) return SQLITE_ERROR;
    pSrv->mutexInit = 1;
--  if( pthread_cond_init(&pSrv->workReady, 0)!=0 ){
-+  if( doltliteCondInit(&pSrv->workReady)!=0 ){
-     serverCleanup(pSrv);
-     return SQLITE_ERROR;
-   }
-@@ -1547,7 +1557,7 @@ static int serverInit(DoltliteServer *pSrv, const DoltliteServeOpts *o){
-     serverCleanup(pSrv);
-     return SQLITE_NOMEM;
-   }
+-  if( pthread_cond_init(&pSrv->workReady, 0)!=0 ) goto fail;
++  if( doltliteCondInit(&pSrv->workReady)!=0 ) goto fail;
+   pSrv->condInit = 1;
+   pSrv->aPending = sqlite3_malloc(sizeof(PendingConn) * SERVER_PENDING_MAX);
+   if( !pSrv->aPending ){ rc = SQLITE_NOMEM; goto fail; }
 -  for(i=0; i<SERVER_PENDING_MAX; i++) pSrv->aPending[i].fd = -1;
 +  for(i=0; i<SERVER_PENDING_MAX; i++) pSrv->aPending[i].fd = DOLTLITE_SERVER_INVALID_SOCKET;
  
    if( zBindAddr==0 || zBindAddr[0]=='\0' ){
      zBindAddr = "127.0.0.1";
-@@ -1588,7 +1598,7 @@ static int serverInit(DoltliteServer *pSrv, const DoltliteServeOpts *o){
-     if( !pSrv->audience ){ serverCleanup(pSrv); return SQLITE_NOMEM; }
    }
-   if( o->certFile && o->keyFile ){
++  if( doltliteNetInit()!=0 ) goto fail;
+   if( inet_pton(AF_INET, zBindAddr, &bindIn)!=1 ) goto fail;
+ 
+   if( pSrv->bSessionLoopbackTransfer ){
+@@ -523,7 +535,7 @@ static int serverInit(DoltliteServer *pSrv, const DoltliteServeOpts *o){
+   }
+   if( hasCert != hasKey ) goto fail;
+   if( hasCert ){
 -    pSrv->tls = doltliteTlsServerNew(o->certFile, o->keyFile);
 +    pSrv->tls = doltliteServerTlsNew(o->certFile, o->keyFile);
-     if( !pSrv->tls ){ serverCleanup(pSrv); return SQLITE_ERROR; }
+     if( !pSrv->tls ) goto fail;
    }
  
-@@ -1612,8 +1622,12 @@ static int serverInit(DoltliteServer *pSrv, const DoltliteServeOpts *o){
+@@ -546,9 +558,8 @@ static int serverInit(DoltliteServer *pSrv, const DoltliteServeOpts *o){
+     }
    }
  
-   if( doltliteNetInit()!=0 ){ serverCleanup(pSrv); return SQLITE_ERROR; }
+-  if( doltliteNetInit()!=0 ) goto fail;
 -  pSrv->listenFd = (int)socket(AF_INET, SOCK_STREAM, 0);
--  if( pSrv->listenFd < 0 ){ serverCleanup(pSrv); return SQLITE_ERROR; }
+-  if( pSrv->listenFd < 0 ) goto fail;
 +  pSrv->listenFd = socket(AF_INET, SOCK_STREAM, 0);
-+  if( !doltliteServerSocketIsValid(pSrv->listenFd) ){ serverCleanup(pSrv); return SQLITE_ERROR; }
-+  if( doltliteServerSocketSetNonblocking(pSrv->listenFd)!=0 ){
-+    serverCleanup(pSrv);
-+    return SQLITE_ERROR;
-+  }
++  if( !doltliteServerSocketIsValid(pSrv->listenFd) ) goto fail;
  
    setsockopt(pSrv->listenFd, SOL_SOCKET, SO_REUSEADDR, (const char*)&opt, sizeof(opt));
  
-@@ -1667,21 +1681,21 @@ static i64 pendingBudget(const DoltliteServer *pSrv, const PendingConn *p){
+@@ -559,7 +570,7 @@ static int serverInit(DoltliteServer *pSrv, const DoltliteServeOpts *o){
+ 
+   if( bind(pSrv->listenFd, (struct sockaddr*)&addr, sizeof(addr)) < 0 ) goto fail;
+   if( listen(pSrv->listenFd, SERVER_LISTEN_BACKLOG) < 0 ) goto fail;
+-  if( doltliteSocketSetBlocking(pSrv->listenFd, 0)!=0 ) goto fail;
++  if( doltliteServerSocketSetBlocking(pSrv->listenFd, 0)!=0 ) goto fail;
+ 
+   addrLen = sizeof(addr);
+   if( getsockname(pSrv->listenFd, (struct sockaddr*)&addr, &addrLen)==0 ){
+@@ -595,21 +606,21 @@ static i64 pendingBudget(const DoltliteServer *pSrv, const PendingConn *p){
  
  static void pendingClose(DoltliteServer *pSrv, PendingConn *p){
    if( p->conn ){
@@ -861,7 +588,7 @@ index e5a4366..c161f05 100644
    p->nBodyAlloc = 0;
  }
  
-@@ -1701,19 +1715,19 @@ static int pendingAppendBody(DoltliteServer *pSrv, PendingConn *p,
+@@ -633,19 +644,19 @@ static int pendingAppendBody(DoltliteServer *pSrv, PendingConn *p,
        }
        nAlloc *= 2;
      }
@@ -875,8 +602,8 @@ index e5a4366..c161f05 100644
      pSrv->nBodyAlloc += nAlloc-p->nBodyAlloc;
 -    pthread_mutex_unlock(&pSrv->mutex);
 +    doltliteMutexUnlock(&pSrv->mutex);
-     rc = remoteSrvGrowBuf(&p->pBody, &p->nBodyAlloc, nAlloc,
-                           pSrv->maxRequestBytes);
+     rc = remoteSrvGrowRespBuf(0, &p->pBody, &p->nBodyAlloc, nAlloc,
+                               pSrv->maxRequestBytes);
      if( rc!=SQLITE_OK ){
 -      pthread_mutex_lock(&pSrv->mutex);
 +      doltliteMutexLock(&pSrv->mutex);
@@ -886,7 +613,7 @@ index e5a4366..c161f05 100644
        return rc;
      }
    }
-@@ -1735,8 +1749,8 @@ static int pendingHeaderEnd(const char *aBuf, int nBuf){
+@@ -656,8 +667,8 @@ static int pendingAppendBody(DoltliteServer *pSrv, PendingConn *p,
  
  static int enqueueJob(
    DoltliteServer *pSrv,
@@ -897,7 +624,7 @@ index e5a4366..c161f05 100644
    char *zPrefix,
    int nPrefix,
    int nHeader,
-@@ -1748,14 +1762,14 @@ static int enqueueJob(
+@@ -669,14 +680,14 @@ static int enqueueJob(
    int idx;
    struct ServerJob *job;
  
@@ -916,7 +643,7 @@ index e5a4366..c161f05 100644
      return -1;
    }
    idx = (pSrv->queueHead + pSrv->nQueue) % SERVER_QUEUE_SIZE;
-@@ -1770,8 +1784,8 @@ static int enqueueJob(
+@@ -691,8 +702,8 @@ static int enqueueJob(
    job->nBodyAlloc = nBodyAlloc;
    job->requestStatus = requestStatus;
    pSrv->nQueue++;
@@ -927,7 +654,7 @@ index e5a4366..c161f05 100644
    return 0;
  }
  
-@@ -1784,23 +1798,28 @@ static int pendingPromote(
+@@ -705,8 +716,8 @@ static int pendingPromote(
  ){
    char *zCopy;
    int nPrefix;
@@ -938,20 +665,12 @@ index e5a4366..c161f05 100644
  
    nPrefix = p->nBuf;
    zCopy = sqlite3_malloc(nPrefix + 1);
-   if( !zCopy ) return -1;
-   memcpy(zCopy, p->aBuf, (size_t)nPrefix);
-   zCopy[nPrefix] = 0;
--  if( doltliteSocketSetBlocking(p->fd, 1)!=0
--   || (p->conn ? doltliteConnSetTimeout(p->conn, pSrv->timeoutMs)
--               : doltliteSocketSetTimeout(p->fd, pSrv->timeoutMs))!=0 ){
-+#ifndef _WIN32
+@@ -716,13 +727,13 @@ static int pendingPromote(
+   /* Response write deadlines start inside handleRequest right before writing,
+   ** uniformly for plain HTTP and HTTPS, so queueing/locking/hooks do not eat
+   ** into the write budget. */
+-  if( doltliteSocketSetBlocking(p->fd, 1)!=0 ){
 +  if( doltliteServerSocketSetBlocking(p->fd, 1)!=0 ){
-+    sqlite3_free(zCopy);
-+    return -1;
-+  }
-+#endif
-+  if( (p->conn ? doltliteServerConnSetTimeout(p->conn, pSrv->timeoutMs)
-+               : doltliteServerSocketSetTimeout(p->fd, pSrv->timeoutMs))!=0 ){
      sqlite3_free(zCopy);
      return -1;
    }
@@ -962,7 +681,7 @@ index e5a4366..c161f05 100644
    p->conn = 0;
    p->nBuf = 0;
    p->bHandshake = 0;
-@@ -1815,9 +1834,9 @@ static int pendingPromote(
+@@ -737,9 +748,9 @@ static int pendingPromote(
  static int pendingIngest(DoltliteServer *pSrv, PendingConn *p){
    int nHeader = 0;
  
@@ -974,7 +693,7 @@ index e5a4366..c161f05 100644
      if( step<0 ){
        pendingClose(pSrv, p);
        return 1;
-@@ -1838,9 +1857,9 @@ static int pendingIngest(DoltliteServer *pSrv, PendingConn *p){
+@@ -760,9 +771,9 @@ static int pendingIngest(DoltliteServer *pSrv, PendingConn *p){
      int n;
      int space = MAX_HEADER_SIZE - 1 - p->nBuf;
      if( p->conn ){
@@ -984,9 +703,9 @@ index e5a4366..c161f05 100644
 -      n = doltliteSocketRecv(p->fd, p->aBuf + p->nBuf, space);
 +      n = doltliteServerSocketRecvNonblock(p->fd, p->aBuf + p->nBuf, space);
      }
-     if( n==-2 ) return 0;
-     if( n<=0 ){
-@@ -1877,8 +1896,8 @@ static int pendingIngest(DoltliteServer *pSrv, PendingConn *p){
+     if( n==-2 || n==-3 ){
+       p->bWantWrite = (n==-3);
+@@ -803,8 +814,8 @@ static int pendingIngest(DoltliteServer *pSrv, PendingConn *p){
        p->requestStatus = 400;
      }else if( nRead>0 ){
        if( nRead>(int)sizeof(aData) ) nRead = sizeof(aData);
@@ -994,10 +713,10 @@ index e5a4366..c161f05 100644
 -                  : doltliteSocketRecv(p->fd, aData, nRead);
 +      n = p->conn ? doltliteServerConnReadNonblock(p->conn, aData, nRead)
 +                  : doltliteServerSocketRecvNonblock(p->fd, aData, nRead);
-       if( n==-2 ) return 0;
-       if( n<=0 ){
-         p->requestStatus = 400;
-@@ -1904,16 +1923,16 @@ static int pendingAdd(
+       if( n==-2 || n==-3 ){
+         p->bWantWrite = (n==-3);
+         return 0;
+@@ -836,16 +847,16 @@ static int pendingAdd(
    DoltliteServer *pSrv,
    PendingConn *aPending,
    int *pnPending,
@@ -1013,14 +732,14 @@ index e5a4366..c161f05 100644
    }
 -  if( doltliteSocketSetBlocking(clientFd, 0)!=0 ){
 -    doltliteCloseSocket(clientFd);
-+  if( doltliteServerSocketSetNonblocking(clientFd)!=0 ){
++  if( doltliteServerSocketSetBlocking(clientFd, 0)!=0 ){
 +    doltliteServerSocketClose(clientFd);
      return -1;
    }
    p = &aPending[*pnPending];
-@@ -1921,9 +1940,9 @@ static int pendingAdd(
+@@ -853,9 +864,9 @@ static int pendingAdd(
    p->fd = clientFd;
-   p->startMs = monotonicMs();
+   p->startMs = doltliteMonotonicMs();
    if( pSrv->tls ){
 -    p->conn = doltliteConnServerAttach(pSrv->tls, clientFd);
 +    p->conn = doltliteServerConnAttach(pSrv->tls, clientFd);
@@ -1030,7 +749,7 @@ index e5a4366..c161f05 100644
        return -1;
      }
      p->bHandshake = 1;
-@@ -1934,7 +1953,7 @@ static int pendingAdd(
+@@ -866,7 +877,7 @@ static int pendingAdd(
  
  static void serverLoop(DoltliteServer *pSrv){
    PendingConn *aPending = pSrv->aPending;
@@ -1039,7 +758,7 @@ index e5a4366..c161f05 100644
    int nPending = 0;
    int i;
  
-@@ -1942,26 +1961,26 @@ static void serverLoop(DoltliteServer *pSrv){
+@@ -874,28 +885,28 @@ static void serverLoop(DoltliteServer *pSrv){
    while( serverIsRunning(pSrv) ){
      int nReady;
      int nPolled;
@@ -1066,15 +785,17 @@ index e5a4366..c161f05 100644
      if( nReady<0 ) continue;
  
 -    if( (aPoll[0].revents & POLLIN)!=0 ){
--      clientFd = (int)accept(pSrv->listenFd, 0, 0);
--      if( clientFd>=0
 +    if( (aPoll[0].revents & DOLTLITE_SERVER_POLLIN)!=0 ){
-+      clientFd = accept(pSrv->listenFd, 0, 0);
-+      if( doltliteServerSocketIsValid(clientFd)
-        && pendingAdd(pSrv, aPending, &nPending, clientFd)==0
-        && pendingIngest(pSrv, &aPending[nPending-1]) ){
-         nPending--;
-@@ -1972,8 +1991,8 @@ static void serverLoop(DoltliteServer *pSrv){
+       int nAccept;
+       for(nAccept=0; nAccept<SERVER_PENDING_MAX; nAccept++){
+-        clientFd = (int)accept(pSrv->listenFd, 0, 0);
+-        if( clientFd<0 ) break;
++        clientFd = accept(pSrv->listenFd, 0, 0);
++        if( !doltliteServerSocketIsValid(clientFd) ) break;
+         if( pendingAdd(pSrv, aPending, &nPending, clientFd)==0
+          && pendingIngest(pSrv, &aPending[nPending-1]) ){
+           nPending--;
+@@ -907,8 +918,8 @@ static void serverLoop(DoltliteServer *pSrv){
        int remove = 0;
        int ready = aPoll[i+1].revents;
        PendingConn *p = &aPending[i];
@@ -1084,11 +805,11 @@ index e5a4366..c161f05 100644
 +       || (p->bWantWrite && (ready & DOLTLITE_SERVER_POLLOUT)!=0) ){
          remove = pendingIngest(pSrv, p);
        }
-       if( !remove && monotonicMs() - p->startMs > pendingBudget(pSrv, p) ){
-@@ -1993,12 +2012,12 @@ static void serverLoop(DoltliteServer *pSrv){
- }
+       if( !remove && doltliteMonotonicMs() - p->startMs > pendingBudget(pSrv, p) ){
+@@ -929,12 +940,12 @@ static void serverLoop(DoltliteServer *pSrv){
  
  static void serverCleanup(DoltliteServer *pSrv){
+   assert( pSrv->nRespAlloc == 0 );
 -  if( pSrv->listenFd >= 0 ){
 -    doltliteCloseSocket(pSrv->listenFd);
 -    pSrv->listenFd = -1;
@@ -1102,7 +823,7 @@ index e5a4366..c161f05 100644
      pSrv->tls = 0;
    }
    remoteDbCacheClear(pSrv);
-@@ -2011,11 +2030,11 @@ static void serverCleanup(DoltliteServer *pSrv){
+@@ -949,18 +960,18 @@ static void serverCleanup(DoltliteServer *pSrv){
    sqlite3_free(pSrv->aPending);
    pSrv->aPending = 0;
    if( pSrv->condInit ){
@@ -1116,7 +837,36 @@ index e5a4366..c161f05 100644
      pSrv->mutexInit = 0;
    }
  }
-@@ -2062,10 +2081,10 @@ int doltliteServe(const char *zDir, int port, const char *zBindAddr){
+ 
+ static void serverStopAndFree(DoltliteServer *pSrv, int bJoinThread, int bFree){
+   serverRequestStop(pSrv);
+-  if( bJoinThread ) pthread_join(pSrv->thread, 0);
++  if( bJoinThread ) doltliteThreadJoin(pSrv->thread);
+   serverJoinWorkers(pSrv);
+   serverCleanup(pSrv);
+   if( bFree ) sqlite3_free(pSrv);
+@@ -980,7 +991,7 @@ static int remoteSrvProbeInitForTest(
+   if( pMutexInit ) *pMutexInit = server.mutexInit;
+   if( pCondInit ) *pCondInit = server.condInit;
+   if( rc==SQLITE_OK ){
+-    if( pNonBlock ) *pNonBlock = doltliteSocketIsNonBlocking(server.listenFd);
++    if( pNonBlock ) *pNonBlock = 1; /* serverInit set the listener nonblocking. */
+     serverStopAndFree(&server, 0, 0);
+   }else{
+     serverCleanup(&server);
+@@ -999,9 +1010,9 @@ int doltliteRemoteSrvInitForTest(
+ int doltliteRemoteSrvDbCacheCountForTest(DoltliteServer *pSrv){
+   int n;
+   if( !pSrv ) return 0;
+-  pthread_mutex_lock(&pSrv->mutex);
++  doltliteMutexLock(&pSrv->mutex);
+   n = pSrv->nDbCache;
+-  pthread_mutex_unlock(&pSrv->mutex);
++  doltliteMutexUnlock(&pSrv->mutex);
+   return n;
+ }
+ 
+@@ -1033,10 +1044,10 @@ int doltliteServe(const char *zDir, int port, const char *zBindAddr){
    return doltliteServeOpts(&o);
  }
  
@@ -1128,31 +878,354 @@ index e5a4366..c161f05 100644
 +  DOLTLITE_THREAD_RETURN;
  }
  
- DoltliteServer *doltliteServeAsyncOpts(const DoltliteServeOpts *o){
-@@ -2081,7 +2100,7 @@ DoltliteServer *doltliteServeAsyncOpts(const DoltliteServeOpts *o){
-     return 0;
+ DoltliteServer *doltliteServeAsyncHooks(
+@@ -1064,7 +1075,7 @@ DoltliteServer *doltliteServeAsyncHooks(
+     }
    }
  
 -  if( pthread_create(&pSrv->thread, 0, serverThreadEntry, pSrv)!=0 ){
 +  if( doltliteThreadCreate(&pSrv->thread, serverThreadEntry, pSrv)!=0 ){
-     serverRequestStop(pSrv);
-     serverJoinWorkers(pSrv);
-     serverCleanup(pSrv);
-@@ -2105,7 +2124,7 @@ DoltliteServer *doltliteServeAsync(const char *zDir, int port,
- void doltliteServerStop(DoltliteServer *pServer){
-   if( !pServer ) return;
-   serverRequestStop(pServer);
--  pthread_join(pServer->thread, 0);
-+  doltliteThreadJoin(pServer->thread);
-   serverJoinWorkers(pServer);
-   serverCleanup(pServer);
-   sqlite3_free(pServer);
+     serverStopAndFree(pSrv, 0, 1);
+     return 0;
+   }
+diff --git a/doltlite_remotesrv_http.c b/doltlite_remotesrv_http.c
+index b57ce51..2e26b5d 100644
+--- a/doltlite_remotesrv_http.c
++++ b/doltlite_remotesrv_http.c
+@@ -34,22 +34,22 @@ REMOTESRV_TLS RemoteSrvPending *remotesrvPending;
+ 
+ static int remoteSrvRespReserve(DoltliteServer *pSrv, i64 nDelta){
+   if( !pSrv || nDelta<=0 ) return SQLITE_OK;
+-  pthread_mutex_lock(&pSrv->mutex);
++  doltliteMutexLock(&pSrv->mutex);
+   if( nDelta > pSrv->nRespBufferMax - pSrv->nRespAlloc ){
+-    pthread_mutex_unlock(&pSrv->mutex);
++    doltliteMutexUnlock(&pSrv->mutex);
+     return SQLITE_BUSY;
+   }
+   pSrv->nRespAlloc += nDelta;
+-  pthread_mutex_unlock(&pSrv->mutex);
++  doltliteMutexUnlock(&pSrv->mutex);
+   return SQLITE_OK;
+ }
+ 
+ static void remoteSrvRespRelease(DoltliteServer *pSrv, i64 nDelta){
+   if( !pSrv || nDelta<=0 ) return;
+-  pthread_mutex_lock(&pSrv->mutex);
++  doltliteMutexLock(&pSrv->mutex);
+   pSrv->nRespAlloc -= nDelta;
+   assert( pSrv->nRespAlloc >= 0 );
+-  pthread_mutex_unlock(&pSrv->mutex);
++  doltliteMutexUnlock(&pSrv->mutex);
+ }
+ 
+ /* Enforce both an idle timeout (timeoutMs) and a minimum sustained drain rate
+@@ -57,7 +57,7 @@ static void remoteSrvRespRelease(DoltliteServer *pSrv, i64 nDelta){
+ ** Clamping *pBudgetMs to now + timeoutMs prevents kernel send-buffer fills or
+ ** fast prefixes from banking unbounded credit for a later trickle. */
+ static int remoteSrvWriteSlice(
+-  DoltliteConn *conn,
++  DoltliteServerConn *conn,
+   const u8 *pBuf,
+   int nBuf,
+   int timeoutMs,
+@@ -73,8 +73,8 @@ static int remoteSrvWriteSlice(
+     if( rem <= 0 ) return 1;
+     if( chunk > SERVER_RESP_WRITE_SLICE ) chunk = SERVER_RESP_WRITE_SLICE;
+     sliceMs = rem > 0x7fffffff ? 0x7fffffff : (int)rem;
+-    if( doltliteConnSetTimeout(conn, sliceMs)!=0 ) return 1;
+-    if( doltliteConnWriteAll(conn, pBuf + off, chunk)!=0 ) return 1;
++    if( doltliteServerConnSetTimeout(conn, sliceMs)!=0 ) return 1;
++    if( doltliteServerConnWriteAll(conn, pBuf + off, chunk)!=0 ) return 1;
+     off += chunk;
+     now = doltliteMonotonicMs();
+     *pCreditNum += (i64)chunk * 1000;
+@@ -90,7 +90,7 @@ static int remoteSrvWriteSlice(
+ 
+ static int remoteSrvWriteResponse(
+   DoltliteServer *pSrv,
+-  DoltliteConn *conn,
++  DoltliteServerConn *conn,
+   const char *zHeader,
+   int nHeader,
+   const u8 *pBody,
+@@ -152,7 +152,7 @@ static int formatResponseHeader(
+ ** handle lock is held) or write immediately. When bOwned is set, takes
+ ** ownership of pOwnedBody and its nBodyAlloc reservation in pSrv->nRespAlloc. */
+ static void sendResponseStageOrWrite(
+-  DoltliteConn *fd,
++  DoltliteServerConn *fd,
+   int status,
+   const char *zStatus,
+   const char *zContentType,
+@@ -216,7 +216,7 @@ static void sendResponseStageOrWrite(
+ }
+ 
+ static void sendResponseEx(
+-  DoltliteConn *fd,
++  DoltliteServerConn *fd,
+   int status,
+   const char *zStatus,
+   const char *zContentType,
+@@ -227,22 +227,22 @@ static void sendResponseEx(
+                            pBody, 0, nBody, 0, 0);
+ }
+ 
+-static void sendResponse(DoltliteConn *fd, int status, const char *zStatus,
++static void sendResponse(DoltliteServerConn *fd, int status, const char *zStatus,
+                          const u8 *pBody, int nBody){
+   sendResponseEx(fd, status, zStatus, 0, pBody, nBody);
+ }
+ 
+-static void sendOk(DoltliteConn *fd, const u8 *pBody, int nBody){
++static void sendOk(DoltliteServerConn *fd, const u8 *pBody, int nBody){
+   sendResponse(fd, 200, "OK", pBody, nBody);
+ }
+ 
+-static void sendOkOwned(DoltliteConn *fd, u8 *pBody, int nBody, i64 nBodyAlloc){
++static void sendOkOwned(DoltliteServerConn *fd, u8 *pBody, int nBody, i64 nBodyAlloc){
+   sendResponseStageOrWrite(fd, 200, "OK", 0, 0, pBody, nBody, nBodyAlloc, 1);
+ }
+ 
+ /* Structured error body: {"code","sqlite","message"}. */
+ static void sendStructuredError(
+-  DoltliteConn *fd,
++  DoltliteServerConn *fd,
+   int httpStatus,
+   const char *zHttpReason,
+   const char *zCode,
+@@ -262,12 +262,12 @@ static void sendStructuredError(
+                  (const u8*)zBody, nBody);
+ }
+ 
+-static void sendBadRequest(DoltliteConn *fd){
++static void sendBadRequest(DoltliteServerConn *fd){
+   sendStructuredError(fd, 400, "Bad Request", "bad_request", SQLITE_ERROR,
+                       "bad request");
+ }
+ 
+-static void sendSqliteError(DoltliteConn *fd, int rc){
++static void sendSqliteError(DoltliteServerConn *fd, int rc){
+   static const struct {
+     int rc;
+     int status;
+@@ -312,7 +312,7 @@ static void sendSqliteError(DoltliteConn *fd, int rc){
+                       rc ? rc : SQLITE_ERROR, "internal error");
+ }
+ 
+-static void sendResponseBudgetExceeded(DoltliteConn *fd){
++static void sendResponseBudgetExceeded(DoltliteServerConn *fd){
+   sendStructuredError(fd, 503, "Service Unavailable", "busy", SQLITE_BUSY,
+                       "server response buffer limit reached; retry");
+ }
+@@ -357,18 +357,18 @@ int remoteSrvGrowRespBuf(
+   if( nNew<need ) return SQLITE_TOOBIG;
+ 
+   if( pSrv ){
+-    pthread_mutex_lock(&pSrv->mutex);
++    doltliteMutexLock(&pSrv->mutex);
+     if( nNew - nOld > pSrv->nRespBufferMax - pSrv->nRespAlloc ){
+       i64 nMinDelta = need - nOld;
+       if( nMinDelta > pSrv->nRespBufferMax - pSrv->nRespAlloc ){
+-        pthread_mutex_unlock(&pSrv->mutex);
++        doltliteMutexUnlock(&pSrv->mutex);
+         return SQLITE_BUSY;
+       }
+       nNew = need;
+     }
+     nDelta = nNew - nOld;
+     pSrv->nRespAlloc += nDelta;
+-    pthread_mutex_unlock(&pSrv->mutex);
++    doltliteMutexUnlock(&pSrv->mutex);
+   }
+ 
+   pTmp = (u8*)sqlite3_realloc64(*pp, (sqlite3_uint64)nNew);
+@@ -665,7 +665,7 @@ int doltliteRemoteSrvResolveRootForTest(
+   return remoteSrvResolveRoot(pStore, pRoot);
+ }
+ 
+-static void handleGetRoot(ChunkStore *pStore, DoltliteConn *fd){
++static void handleGetRoot(ChunkStore *pStore, DoltliteServerConn *fd){
+   ProllyHash root;
+   int rc = remoteSrvResolveRoot(pStore, &root);
+   if( rc==SQLITE_OK ) sendOk(fd, root.data, PROLLY_HASH_SIZE);
+@@ -673,7 +673,7 @@ static void handleGetRoot(ChunkStore *pStore, DoltliteConn *fd){
+ }
+ 
+ static void handleHasChunks(DoltliteServer *pSrv, ChunkStore *pStore,
+-                            DoltliteConn *fd, const u8 *pBody, int nBody){
++                            DoltliteServerConn *fd, const u8 *pBody, int nBody){
+   int nHashes;
+   u8 *aResult;
+   int rc;
+@@ -719,7 +719,7 @@ static void handleHasChunks(DoltliteServer *pSrv, ChunkStore *pStore,
+ ** 0xFFFFFFFF if absent. Capped at MAX_RESPONSE_BYTES (413) and bounded
+ ** globally across workers by pSrv->nRespBufferMax (503). */
+ static void handleGetChunks(DoltliteServer *pSrv, ChunkStore *pStore,
+-                            DoltliteConn *fd, const u8 *pBody, int nBody){
++                            DoltliteServerConn *fd, const u8 *pBody, int nBody){
+   int nHashes, i, j, rc = SQLITE_OK;
+   int bTooLarge = 0;
+   int bBudgetExceeded = 0;
+@@ -790,7 +790,7 @@ get_chunks_done:
+ }
+ 
+ static void sendStoredChunk(DoltliteServer *pSrv, ChunkStore *pStore,
+-                            DoltliteConn *fd, const ProllyHash *pHash){
++                            DoltliteServerConn *fd, const ProllyHash *pHash){
+   u8 *pData = 0;
+   int nData = 0;
+   int rc = chunkStoreGet(pStore, pHash, &pData, &nData);
+@@ -813,7 +813,7 @@ static void sendStoredChunk(DoltliteServer *pSrv, ChunkStore *pStore,
+ }
+ 
+ static void handleGetChunk(DoltliteServer *pSrv, ChunkStore *pStore,
+-                           DoltliteConn *fd, const char *zHexHash){
++                           DoltliteServerConn *fd, const char *zHexHash){
+   ProllyHash hash;
+ 
+   if( (int)strlen(zHexHash) != PROLLY_HASH_SIZE*2 ){
+@@ -890,7 +890,7 @@ static int remoteSrvStoreChunkBatch(ChunkStore *pStore,
+ }
+ 
+ static void handlePostChunks(DoltliteServer *pSrv, ChunkStore *pStore,
+-                             DoltliteConn *fd,
++                             DoltliteServerConn *fd,
+                              const u8 *pBody, int nBody){
+   int rc = remoteSrvStoreChunkBatchWithLimit(
+       pStore, pBody, nBody, pSrv->maxChunkBytes
+@@ -908,7 +908,7 @@ static void handlePostChunks(DoltliteServer *pSrv, ChunkStore *pStore,
+ }
+ 
+ static void handleGetRefs(DoltliteServer *pSrv, ChunkStore *pStore,
+-                          DoltliteConn *fd){
++                          DoltliteServerConn *fd){
+   if( prollyHashIsEmpty(refsTableGetHash(&pStore->refs)) ){
+     sendSqliteError(fd, SQLITE_NOTFOUND);
+     return;
+@@ -1322,7 +1322,7 @@ static int remoteSrvParseRefsPrefix(
+ /* 409 + BUSY_SNAPSHOT keeps older clients retrying; the code tells newer
+ ** ones to rescan below chunks this server already holds. */
+ static void remoteSrvSendRefsError(
+-  DoltliteConn *fd, int rc, int bMissing, RemoteSrvHook *pHook
++  DoltliteServerConn *fd, int rc, int bMissing, RemoteSrvHook *pHook
+ ){
+   if( rc==SQLITE_AUTH && pHook ){
+     sendStructuredError(fd, 403, "Forbidden", "rejected", rc, pHook->zMessage);
+@@ -1337,7 +1337,7 @@ static void remoteSrvSendRefsError(
+   sendSqliteError(fd, rc);
+ }
+ 
+-static void handlePutRefs(ChunkStore *pStore, DoltliteConn *fd,
++static void handlePutRefs(ChunkStore *pStore, DoltliteServerConn *fd,
+                           const u8 *pBody, int nBody, RemoteSrvHook *pHook,
+                           int bConditional){
+   int bMissing = 0;
+@@ -1411,7 +1411,7 @@ int doltliteRemoteSrvApplyRefsForTest(
+   return remoteSrvCommitPending(pStore);
+ }
+ 
+-static void handleCommit(ChunkStore *pStore, DoltliteConn *fd){
++static void handleCommit(ChunkStore *pStore, DoltliteServerConn *fd){
+   int rc;
+ 
+   rc = remoteSrvPersistRefs(pStore);
+@@ -1461,7 +1461,7 @@ static int classifyRemoteRoute(const char *zMethod, const char *zEndpoint){
+ 
+ void handleRequest(
+   DoltliteServer *pSrv,
+-  DoltliteConn *fd,
++  DoltliteServerConn *fd,
+   char *zPrefix,
+   int nPrefix,
+   int nHeader,
+diff --git a/doltlite_remotesrv_int.h b/doltlite_remotesrv_int.h
+index bc4efae..0539920 100644
+--- a/doltlite_remotesrv_int.h
++++ b/doltlite_remotesrv_int.h
+@@ -13,7 +13,8 @@
+ #ifdef DOLTLITE_HAVE_AUTH
+ 
+ #include "doltlite_net.h"
+-#include <pthread.h>
++#include "doltlite_server_socket.h"
++#include "doltlite_thread.h"
+ #ifndef _WIN32
+ #include <sys/types.h>
+ #endif
+@@ -43,8 +44,8 @@ typedef struct PendingConn PendingConn;
+ typedef struct RemoteSrvPending RemoteSrvPending;
+ 
+ struct ServerJob {
+-  int fd;
+-  DoltliteConn *conn;
++  doltlite_server_socket_t fd;
++  DoltliteServerConn *conn;
+   char *zPrefix;
+   int nPrefix;
+   int nHeader;
+@@ -56,8 +57,8 @@ struct ServerJob {
+ 
+ /* Request bytes collected before a worker is taken. conn is set for TLS. */
+ struct PendingConn {
+-  int fd;
+-  DoltliteConn *conn;
++  doltlite_server_socket_t fd;
++  DoltliteServerConn *conn;
+   i64 startMs;
+   char aBuf[MAX_HEADER_SIZE];
+   int nBuf;
+@@ -92,28 +93,28 @@ struct RemoteDbHandle {
+   ino_t ino;
+   int hasIno;
+ #endif
+-  pthread_mutex_t mu;
++  DoltliteMutex mu;
+   int muInit;
+   RemoteDbHandle *pNext;
+ };
+ 
+ struct DoltliteServer {
+-  int listenFd;
++  doltlite_server_socket_t listenFd;
+   int port;
+   int running;
+   char *zDir;
+-  pthread_t thread;
+-  pthread_t workers[SERVER_WORKERS];
++  DoltliteThread thread;
++  DoltliteThread workers[SERVER_WORKERS];
+   DoltliteWorkerArg workerArgs[SERVER_WORKERS];
+   int nWorkers;
+-  pthread_mutex_t mutex;
+-  pthread_cond_t workReady;
++  DoltliteMutex mutex;
++  DoltliteCond workReady;
+   int mutexInit;
+   int condInit;
+   struct ServerJob queue[SERVER_QUEUE_SIZE];
+   int queueHead;
+   int nQueue;
+-  int activeFd[SERVER_WORKERS];
++  doltlite_server_socket_t activeFd[SERVER_WORKERS];
+   int timeoutMs;
+   int bSessionLoopbackTransfer;
+   int maxRequestBytes;
+@@ -160,7 +161,7 @@ extern REMOTESRV_TLS RemoteSrvPending *remotesrvPending;
+ /* HTTP request framing, routing, ref/chunk handlers (doltlite_remotesrv_http.c). */
+ void handleRequest(
+   DoltliteServer *pSrv,
+-  DoltliteConn *fd,
++  DoltliteServerConn *fd,
+   char *zPrefix,
+   int nPrefix,
+   int nHeader,
 diff --git a/doltlite_server_socket.h b/doltlite_server_socket.h
 new file mode 100644
-index 0000000..959ef75
+index 0000000..e99367b
 --- /dev/null
 +++ b/doltlite_server_socket.h
-@@ -0,0 +1,176 @@
+@@ -0,0 +1,125 @@
 +#ifndef DOLTLITE_SERVER_SOCKET_H
 +#define DOLTLITE_SERVER_SOCKET_H
 +
@@ -1223,13 +1296,6 @@ index 0000000..959ef75
 +  return rc1 == 0 && rc2 == 0 ? 0 : 1;
 +}
 +
-+static inline int doltliteServerSocketSetNonblocking(
-+  doltlite_server_socket_t fd
-+){
-+  u_long enabled = 1;
-+  return ioctlsocket(fd, FIONBIO, &enabled) == 0 ? 0 : 1;
-+}
-+
 +static inline int doltliteServerSocketSetBlocking(
 +  doltlite_server_socket_t fd,
 +  int blocking
@@ -1239,25 +1305,23 @@ index 0000000..959ef75
 +}
 +
 +#else
-+#include <errno.h>
-+#include <fcntl.h>
-+#include <poll.h>
-+#include <sys/socket.h>
-+#include <sys/time.h>
-+#include <unistd.h>
++#include "doltlite_net.h"
 +
 +typedef int doltlite_server_socket_t;
 +typedef socklen_t doltlite_server_socklen_t;
-+typedef struct pollfd doltlite_server_pollfd;
++typedef doltlite_pollfd doltlite_server_pollfd;
 +#define DOLTLITE_SERVER_INVALID_SOCKET (-1)
-+#define doltliteServerSocketClose close
-+#define doltliteServerSocketShutdown(fd) shutdown((fd), SHUT_RDWR)
-+#define doltliteServerPoll(fds, n, ms) poll((fds), (n), (ms))
++#define doltliteServerSocketClose doltliteCloseSocket
++#define doltliteServerSocketShutdown(fd) doltliteShutdownSocket(fd)
++#define doltliteServerPoll(fds, n, ms) doltlitePoll((fds), (n), (ms))
 +#define DOLTLITE_SERVER_POLLIN POLLIN
 +#define DOLTLITE_SERVER_POLLOUT POLLOUT
 +#define DOLTLITE_SERVER_POLLERR POLLERR
 +#define DOLTLITE_SERVER_POLLHUP POLLHUP
 +#define DOLTLITE_SERVER_POLLNVAL POLLNVAL
++#define doltliteServerSocketRecvNonblock doltliteSocketRecv
++#define doltliteServerSocketSetTimeout doltliteSocketSetTimeout
++#define doltliteServerSocketSetBlocking doltliteSocketSetBlocking
 +
 +static inline int doltliteServerSocketIsValid(doltlite_server_socket_t fd) {
 +  return fd >= 0;
@@ -1272,6 +1336,7 @@ index 0000000..959ef75
 +#ifdef MSG_NOSIGNAL
 +  flags = MSG_NOSIGNAL;
 +#endif
++  if (length > 0x7fffffffU) length = 0x7fffffffU;
 +  return (int)send(fd, buffer, length, flags);
 +}
 +
@@ -1280,51 +1345,8 @@ index 0000000..959ef75
 +  void *buffer,
 +  size_t length
 +){
-+  return (int)recv(fd, buffer, length, 0);
-+}
-+
-+static inline int doltliteServerSocketRecvNonblock(
-+  doltlite_server_socket_t fd,
-+  void *buffer,
-+  size_t length
-+){
-+  int n = doltliteServerSocketRecv(fd, buffer, length);
-+  if( n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) ){
-+    return -2;
-+  }
-+  return n;
-+}
-+
-+static inline int doltliteServerSocketSetTimeout(
-+  doltlite_server_socket_t fd,
-+  int timeoutMs
-+){
-+  struct timeval timeout;
-+  int rc1, rc2;
-+  timeout.tv_sec = timeoutMs / 1000;
-+  timeout.tv_usec = (timeoutMs % 1000) * 1000;
-+  rc1 = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
-+  rc2 = setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
-+  return rc1 == 0 && rc2 == 0 ? 0 : 1;
-+}
-+
-+static inline int doltliteServerSocketSetNonblocking(
-+  doltlite_server_socket_t fd
-+){
-+  int flags = fcntl(fd, F_GETFL, 0);
-+  if (flags < 0) return 1;
-+  return fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0 ? 0 : 1;
-+}
-+
-+static inline int doltliteServerSocketSetBlocking(
-+  doltlite_server_socket_t fd,
-+  int blocking
-+){
-+  int flags = fcntl(fd, F_GETFL, 0);
-+  if (flags < 0) return 1;
-+  if (blocking) flags &= ~O_NONBLOCK;
-+  else flags |= O_NONBLOCK;
-+  return fcntl(fd, F_SETFL, flags) == 0 ? 0 : 1;
++  if (length > 0x7fffffffU) length = 0x7fffffffU;
++  return doltliteSocketRecv(fd, buffer, (int)length);
 +}
 +#endif
 +
@@ -1464,10 +1486,10 @@ index 0000000..0a72a2f
 +
 +#endif
 diff --git a/doltlite_tls.c b/doltlite_tls.c
-index 13b3fbd..72a5c9b 100644
+index 4a103ec..15ef2c0 100644
 --- a/doltlite_tls.c
 +++ b/doltlite_tls.c
-@@ -6,9 +6,13 @@
+@@ -6,9 +6,14 @@
  #include "mbedtls/net_sockets.h"
  #include "mbedtls/pk.h"
  #include "mbedtls/ssl.h"
@@ -1478,10 +1500,11 @@ index 13b3fbd..72a5c9b 100644
 +#include "doltlite_thread.h"
 +#include "doltlite_server_socket.h"
 +#include <errno.h>
++#include <limits.h>
  #ifdef _WIN32
  #include <wincrypt.h>
  #endif
-@@ -43,6 +47,16 @@ struct DoltliteTlsServer {
+@@ -45,9 +50,19 @@ struct DoltliteTlsServer {
    mbedtls_ctr_drbg_context drbg;
    mbedtls_entropy_context entropy;
  };
@@ -1497,43 +1520,100 @@ index 13b3fbd..72a5c9b 100644
 +};
  #endif
  
- static void configureSocket(int fd) {
-@@ -83,6 +97,7 @@ static int connSend(void *pCtx, const unsigned char *pBuf, size_t nBuf) {
+-static void configureSocket(int fd) {
++static void configureSocket(doltlite_server_socket_t fd) {
+ #if !defined(_WIN32) && defined(SO_NOSIGPIPE)
+   int one = 1;
+   setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+@@ -138,6 +153,7 @@ static int connSend(void *pCtx, const unsigned char *pBuf, size_t nBuf) {
    n = send(c->net.fd, (const char *)pBuf, (int)nBuf, flags);
  #else
    n = (int)send(c->net.fd, pBuf, nBuf, flags);
 +  if (n < 0 && errno == EINTR) return MBEDTLS_ERR_SSL_WANT_WRITE;
  #endif
-   connIoResult(c, n);
-   return n < 0 ? MBEDTLS_ERR_NET_SEND_FAILED : n;
-@@ -93,6 +108,11 @@ static int connRecv(void *pCtx, unsigned char *pBuf, size_t nBuf) {
+   if (n < 0) {
+     if (doltliteSocketWouldBlock(c->net.fd)) {
+@@ -156,6 +172,11 @@ static int connRecv(void *pCtx, unsigned char *pBuf, size_t nBuf) {
    int n;
-   if (c->idleTimeoutMs && connApplyDeadline(c)) return MBEDTLS_ERR_SSL_TIMEOUT;
+   if (connApplyDeadline(c)) return MBEDTLS_ERR_SSL_TIMEOUT;
    n = mbedtls_net_recv(&c->net, pBuf, nBuf);
 +#ifndef _WIN32
 +  if (n == MBEDTLS_ERR_NET_RECV_FAILED && errno == EINTR) {
 +    return MBEDTLS_ERR_SSL_WANT_READ;
 +  }
 +#endif
-   if (n > 0) connIoResult(c, n);
-   else if (n < 0 && n != MBEDTLS_ERR_SSL_WANT_READ) connIoResult(c, n);
-   return n;
-@@ -155,6 +175,12 @@ DoltliteConn *doltliteConnOpenTimeout(
+ #ifdef _WIN32
+   if (n == MBEDTLS_ERR_NET_RECV_FAILED && WSAGetLastError() == WSAEINTR) {
+     n = MBEDTLS_ERR_SSL_WANT_READ;
+@@ -226,6 +247,12 @@ DoltliteConn *doltliteConnOpenTimeout(
+   int ret;
+ 
    if (!c) return NULL;
-   memset(c, 0, sizeof(*c));
-   c->useTls = useTls;
 +#ifdef MBEDTLS_THREADING_ALT
 +  if (doltliteMbedtlsThreadingInit() != 0) {
 +    sqlite3_free(c);
 +    return NULL;
 +  }
 +#endif
+   memset(c, 0, sizeof(*c));
+   c->useTls = useTls;
    c->ownsConf = 1;
-   if (timeoutMs > 0) {
-     c->deadlineMs = doltliteMonotonicMs() + timeoutMs;
-@@ -304,10 +330,119 @@ void doltliteConnClose(DoltliteConn *c) {
+@@ -416,11 +443,177 @@ void doltliteConnClose(DoltliteConn *c) {
+   sqlite3_free(c);
  }
  
++#ifdef MBEDTLS_THREADING_ALT
++static void doltliteMbedtlsMutexInit(mbedtls_threading_mutex_t *mutex) {
++  (void)doltliteMutexInit(mutex);
++}
++static void doltliteMbedtlsMutexFree(mbedtls_threading_mutex_t *mutex) {
++  doltliteMutexDestroy(mutex);
++}
++static int doltliteMbedtlsMutexLock(mbedtls_threading_mutex_t *mutex) {
++  if (!mutex) return MBEDTLS_ERR_THREADING_BAD_INPUT_DATA;
++  return doltliteMutexLock(mutex) == 0 ? 0 : MBEDTLS_ERR_THREADING_MUTEX_ERROR;
++}
++static int doltliteMbedtlsMutexUnlock(mbedtls_threading_mutex_t *mutex) {
++  if (!mutex) return MBEDTLS_ERR_THREADING_BAD_INPUT_DATA;
++  return doltliteMutexUnlock(mutex) == 0 ? 0 : MBEDTLS_ERR_THREADING_MUTEX_ERROR;
++}
++
++#ifdef _WIN32
++static INIT_ONCE doltliteMbedtlsThreadingOnce = INIT_ONCE_STATIC_INIT;
++static BOOL CALLBACK doltliteInitializeMbedtlsThreading(
++  PINIT_ONCE once, PVOID parameter, PVOID *context
++){
++  (void)once;
++  (void)parameter;
++  (void)context;
++  mbedtls_threading_set_alt(doltliteMbedtlsMutexInit,
++                            doltliteMbedtlsMutexFree,
++                            doltliteMbedtlsMutexLock,
++                            doltliteMbedtlsMutexUnlock);
++  return TRUE;
++}
++int doltliteMbedtlsThreadingInit(void) {
++  return InitOnceExecuteOnce(&doltliteMbedtlsThreadingOnce,
++                             doltliteInitializeMbedtlsThreading,
++                             NULL, NULL) ? 0 : 1;
++}
++#else
++static pthread_once_t doltliteMbedtlsThreadingOnce = PTHREAD_ONCE_INIT;
++static void doltliteInitializeMbedtlsThreading(void) {
++  mbedtls_threading_set_alt(doltliteMbedtlsMutexInit,
++                            doltliteMbedtlsMutexFree,
++                            doltliteMbedtlsMutexLock,
++                            doltliteMbedtlsMutexUnlock);
++}
++int doltliteMbedtlsThreadingInit(void) {
++  return pthread_once(&doltliteMbedtlsThreadingOnce,
++                      doltliteInitializeMbedtlsThreading);
++}
++#endif
++#else
++int doltliteMbedtlsThreadingInit(void) { return 0; }
++#endif
++
  #ifndef DOLTLITE_AUTH_CLIENT_ONLY
 -DoltliteTlsServer *doltliteTlsServerNew(const char *certFile, const char *keyFile) {
 +static int serverConnWait(
@@ -1568,10 +1648,15 @@ index 13b3fbd..72a5c9b 100644
 +    if( rc < 0 && WSAGetLastError()!=WSAEINTR ) return -1;
 +  }
 +#else
-+  (void)c;
-+  (void)events;
-+  (void)startMs;
-+  return 0;
++  doltlite_pollfd pfd;
++  long long deadline = c->timeoutMs > 0
++      ? (long long)startMs + c->timeoutMs : LLONG_MAX;
++  int rc;
++  pfd.fd = c->serverFd;
++  pfd.events = events;
++  pfd.revents = 0;
++  rc = doltlitePollUntil(&pfd, deadline, c->stopCheck, c->stopContext);
++  return rc > 0 ? 0 : -1;
 +#endif
 +}
 +
@@ -1653,7 +1738,7 @@ index 13b3fbd..72a5c9b 100644
  
    mbedtls_x509_crt_init(&s->cert);
    mbedtls_pk_init(&s->key);
-@@ -315,35 +450,33 @@ DoltliteTlsServer *doltliteTlsServerNew(const char *certFile, const char *keyFil
+@@ -428,35 +621,33 @@ DoltliteTlsServer *doltliteTlsServerNew(const char *certFile, const char *keyFil
    mbedtls_ctr_drbg_init(&s->drbg);
    mbedtls_entropy_init(&s->entropy);
  
@@ -1700,7 +1785,7 @@ index 13b3fbd..72a5c9b 100644
    mbedtls_ssl_config_free(&s->conf);
    mbedtls_x509_crt_free(&s->cert);
    mbedtls_pk_free(&s->key);
-@@ -352,53 +485,126 @@ void doltliteTlsServerFree(DoltliteTlsServer *s) {
+@@ -465,53 +656,127 @@ void doltliteTlsServerFree(DoltliteTlsServer *s) {
    sqlite3_free(s);
  }
  
@@ -1793,7 +1878,8 @@ index 13b3fbd..72a5c9b 100644
 +  if( !c->useTls ) return doltliteServerSocketRecvNonblock(c->serverFd, buf, nbuf);
 +  c->bPolling = 1;
 +  n = mbedtls_ssl_read(&c->ssl, (unsigned char*)buf, (size_t)nbuf);
-+  if( n==MBEDTLS_ERR_SSL_WANT_READ || n==MBEDTLS_ERR_SSL_WANT_WRITE ) return -2;
++  if( n==MBEDTLS_ERR_SSL_WANT_READ ) return -2;
++  if( n==MBEDTLS_ERR_SSL_WANT_WRITE ) return -3;
 +  if( n==MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY ) return 0;
 +  return n<0 ? -1 : n;
 +}
@@ -1855,18 +1941,20 @@ index 13b3fbd..72a5c9b 100644
 +
  #endif
 diff --git a/doltlite_tls.h b/doltlite_tls.h
-index d3f4fae..f85e931 100644
+index cf82894..9466256 100644
 --- a/doltlite_tls.h
 +++ b/doltlite_tls.h
-@@ -2,6 +2,7 @@
+@@ -2,6 +2,9 @@
  #define DOLTLITE_TLS_H
  
  #include <stddef.h>
++#ifndef DOLTLITE_AUTH_CLIENT_ONLY
 +#include "doltlite_server_socket.h"
++#endif
  
  #ifdef __cplusplus
  extern "C" {
-@@ -21,18 +22,40 @@ static inline DoltliteConn *doltliteConnOpen(const char *host, int port, int use
+@@ -23,18 +26,40 @@ static inline DoltliteConn *doltliteConnOpen(const char *host, int port, int use
  
  #ifndef DOLTLITE_AUTH_CLIENT_ONLY
  typedef struct DoltliteTlsServer DoltliteTlsServer;
@@ -1909,10 +1997,10 @@ index d3f4fae..f85e931 100644
 +void doltliteServerConnClose(DoltliteServerConn *conn);
  #endif
  
-+/* Initialize the configured Mbed TLS thread hooks before network/TLS use. */
++/* Configure Mbed TLS's alternate lock hooks once before its first use. */
 +int doltliteMbedtlsThreadingInit(void);
 +
- /* >0 bytes, 0 on EOF, -1 on error, -2 if a nonblocking read would wait. */
+ /* >0 bytes, 0 on EOF, -1 on error, -2 want read, -3 want write. */
  int doltliteConnReadNonblock(DoltliteConn *conn, void *buf, int nbuf);
  
 diff --git a/mbedtls/library/net_sockets.c b/mbedtls/library/net_sockets.c

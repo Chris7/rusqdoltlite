@@ -730,6 +730,21 @@ fn http_progress_plans_first_and_counts_only_acknowledged_batches_across_resume(
         first_plan_position < first_chunk_requests[0].0,
         "the plan must arrive before the first chunk upload"
     );
+    let presence_lookups = first_attempt
+        .iter()
+        .enumerate()
+        .filter_map(|(index, entry)| match entry {
+            TraceEntry::Request(request) if request.path.ends_with("/has-chunks") => Some(index),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        !presence_lookups.is_empty()
+            && presence_lookups
+                .iter()
+                .all(|index| *index < first_plan_position),
+        "destination presence is checked during preflight and the frozen plan is replayed without re-querying"
+    );
 
     let first_batch_records = chunk_records(&first_chunk_requests[0].1.body);
     let rejected_batch_records = chunk_records(&first_chunk_requests[1].1.body);

@@ -1,6 +1,7 @@
 --- a/doltlite.c
 +++ b/doltlite.c
-@@ -494575,6 +494575,60 @@
+@@ -533786,5 +533786,59 @@
+ SQLITE_API void SQLITE_APICALL sqlite3_doltlite_bcvfs_upload_unlock(void *pLock){
    if( pLock ) chunkStoreUnlock((ChunkStore*)pLock);
  }
  
@@ -58,6 +59,4 @@
 +  return rc;
 +}
 +
- int doltliteBtreeSerialize(
-   Btree *p,
-   const char *zBranch,
+ ProllyCache *doltliteBtreeCache(Btree *p){

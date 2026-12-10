@@ -23,13 +23,13 @@ extern "C" {
     ) -> ::core::ffi::c_int;
 }
 
-pub const SQLITE_VERSION: &::core::ffi::CStr = c"3.54.0";
-pub const SQLITE_VERSION_NUMBER: i32 = 3054000;
+pub const SQLITE_VERSION: &::core::ffi::CStr = c"3.55.0";
+pub const SQLITE_VERSION_NUMBER: i32 = 3055000;
 pub const SQLITE_SOURCE_ID: &::core::ffi::CStr =
-    c"2026-10-01 11:21:02 92709f54d4c58cf174f305b58971a01878af313157a11549b588a2521670alt1";
+    c"2026-12-01 01:12:11 3b82f04773240bd5fda2984c1ba83d5f4658af6a06fc3c8cfd440fe969eaalt1";
 pub const SQLITE_SCM_BRANCH: &::core::ffi::CStr = c"trunk";
 pub const SQLITE_SCM_TAGS: &::core::ffi::CStr = c"";
-pub const SQLITE_SCM_DATETIME: &::core::ffi::CStr = c"2026-10-01T11:21:02.802Z";
+pub const SQLITE_SCM_DATETIME: &::core::ffi::CStr = c"2026-12-01T01:12:11.417Z";
 pub const SQLITE_OK: i32 = 0;
 pub const SQLITE_ERROR: i32 = 1;
 pub const SQLITE_INTERNAL: i32 = 2;
@@ -59,6 +59,7 @@ pub const SQLITE_RANGE: i32 = 25;
 pub const SQLITE_NOTADB: i32 = 26;
 pub const SQLITE_NOTICE: i32 = 27;
 pub const SQLITE_WARNING: i32 = 28;
+pub const SQLITE_MOVED: i32 = 29;
 pub const SQLITE_ROW: i32 = 100;
 pub const SQLITE_DONE: i32 = 101;
 pub const SQLITE_ERROR_MISSING_COLLSEQ: i32 = 257;
@@ -299,7 +300,8 @@ pub const SQLITE_DBCONFIG_ENABLE_ATTACH_CREATE: i32 = 1020;
 pub const SQLITE_DBCONFIG_ENABLE_ATTACH_WRITE: i32 = 1021;
 pub const SQLITE_DBCONFIG_ENABLE_COMMENTS: i32 = 1022;
 pub const SQLITE_DBCONFIG_FP_DIGITS: i32 = 1023;
-pub const SQLITE_DBCONFIG_MAX: i32 = 1023;
+pub const SQLITE_DBCONFIG_VDBE_TRACE: i32 = 1024;
+pub const SQLITE_DBCONFIG_MAX: i32 = 1024;
 pub const SQLITE_SETLK_BLOCK_ON_CONNECT: i32 = 1;
 pub const SQLITE_DENY: i32 = 1;
 pub const SQLITE_IGNORE: i32 = 2;
@@ -355,6 +357,7 @@ pub const SQLITE_LIMIT_WORKER_THREADS: i32 = 11;
 pub const SQLITE_LIMIT_PARSER_DEPTH: i32 = 12;
 pub const SQLITE_LIMIT_SCHEMA: i32 = 13;
 pub const SQLITE_LIMIT_TRIGGER_STEPS: i32 = 14;
+pub const SQLITE_LIMIT_CTES: i32 = 15;
 pub const SQLITE_PREPARE_PERSISTENT: ::core::ffi::c_uint = 1;
 pub const SQLITE_PREPARE_NORMALIZE: ::core::ffi::c_uint = 2;
 pub const SQLITE_PREPARE_NO_VTAB: ::core::ffi::c_uint = 4;
@@ -457,7 +460,9 @@ pub const SQLITE_TESTCTRL_TUNE: i32 = 32;
 pub const SQLITE_TESTCTRL_LOGEST: i32 = 33;
 pub const SQLITE_TESTCTRL_USELONGDOUBLE: i32 = 34;
 pub const SQLITE_TESTCTRL_ATOF: i32 = 34;
-pub const SQLITE_TESTCTRL_LAST: i32 = 34;
+pub const SQLITE_TESTCTRL_EXPIRE_STMTS: i32 = 35;
+pub const SQLITE_TESTCTRL_FP_DIGITS: i32 = 36;
+pub const SQLITE_TESTCTRL_LAST: i32 = 36;
 pub const SQLITE_COPY: i32 = 0;
 pub const SQLITE_XFER: i32 = 1;
 pub const SQLITE_FINISH: i32 = 2;
@@ -2698,6 +2703,29 @@ unsafe extern "C" {
         db: *mut sqlite3,
         pRefs: *const ::core::ffi::c_void,
         nRefs: ::core::ffi::c_int,
+    ) -> ::core::ffi::c_int;
+}
+unsafe extern "C" {
+    pub fn doltlite_dump_sql(
+        pSource: *mut sqlite3,
+        zRef: *const ::core::ffi::c_char,
+        xWrite: ::core::option::Option<
+            unsafe extern "C" fn(
+                arg1: *mut ::core::ffi::c_void,
+                arg2: *const ::core::ffi::c_void,
+                arg3: ::core::ffi::c_int,
+            ) -> ::core::ffi::c_int,
+        >,
+        pContext: *mut ::core::ffi::c_void,
+        pzError: *mut *mut ::core::ffi::c_char,
+    ) -> ::core::ffi::c_int;
+}
+unsafe extern "C" {
+    pub fn doltlite_export_sqlite(
+        pSource: *mut sqlite3,
+        zRef: *const ::core::ffi::c_char,
+        pDestination: *mut sqlite3,
+        pzError: *mut *mut ::core::ffi::c_char,
     ) -> ::core::ffi::c_int;
 }
 unsafe extern "C" {

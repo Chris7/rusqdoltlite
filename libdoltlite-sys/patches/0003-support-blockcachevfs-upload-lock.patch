@@ -1,8 +1,10 @@
 diff --git a/doltlite.c b/doltlite.c
 --- a/doltlite.c
 +++ b/doltlite.c
-@@ -493179,4 +493179,37 @@
-   return &p->pBt->store;
+@@ -533734,6 +533734,39 @@
+ ChunkStore *doltliteBtreeChunkStore(Btree *p){
+   if( !p || !sqlite3BtreeIsDoltliteFormat(p) || !p->pBt ) return 0;
+   return p->pBt->pStore;
  }
  
 +/* CBS calls these hooks around its upload checkpoint and remote transfer.
@@ -38,4 +40,4 @@ diff --git a/doltlite.c b/doltlite.c
 +  if( pLock ) chunkStoreUnlock((ChunkStore*)pLock);
 +}
 +
- int doltliteBtreeSerialize(
+ ProllyCache *doltliteBtreeCache(Btree *p){

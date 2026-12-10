@@ -1,42 +1,39 @@
-Subject: [PATCH] Bound and observe DoltLite HTTP session transfers
-Base: DoltLite master ffa0eafa93ab695f7863703a2cdaaa3fb7663374
+Subject: [PATCH] Bound HTTP sessions and report native push transfer progress
+Base: DoltLite 8c6837530e472b64bf8610381d45c4283d637695 after patches 0001-0008
 
-This is a regenerated net patch against the state after DoltLite patches
-0001-0008. The upstream master already supplies inactivity deadline refresh and
-its native TLS transport; those duplicate hunks were removed after regression
-evaluation. Keep the remaining fork contracts below in numbered patches and
-leave the tracked upstream amalgamation and sidecars pristine.
+Keep the local HTTP session, transport, and push-observer contracts that are
+not supplied by the upgraded upstream source. DoltLite now supplies the
+streaming chunk decoder, TLS transport, and verified sync traversal used by
+these changes.
 
 Retained behavior:
-- Keep public RemoteServer limits at 64 MiB per chunk and 128 MiB per request.
-  A session-owned numeric IPv4 loopback server may accept bodies up to the
-  native signed-int bound; a single Prolly chunk stays 24 bytes below it for
-  hash and length framing. Permit slow body progress for this same-process
-  loopback path while ordinary servers retain their request limits.
-- Add request-local http_idle_timeout_ms, capped at five minutes and taking
-  precedence over DOLTLITE_HTTP_TIMEOUT_MS. Preserve phase-specific safe
-  transport diagnostics and SQLite result codes. Allow timeout zero only for
-  clear HTTP URLs with numeric IPv4 literals in 127/8.
-- Add opt-in per-connection Rust callbacks for logical Dolt push chunk progress.
-  Plan reachable destination-missing chunks before transfer and retain hashes
-  and lengths, not payloads. Count synchronous writes on success and HTTP writes
-  after the full batch succeeds.
-- Retry oversized /get-chunks responses as smaller hash ranges after HTTP 413 or
-  the fixed 128 MiB response bound, preserve output order, and keep a single
-  overlarge chunk an error.
-- Decode strict HTTP/1.1 chunked responses without Content-Length. Validate
-  bounded extensions and trailers, cap encoded and decoded bodies at 128 MiB,
-  and stop when the final chunk arrives even on a keepalive connection.
+- Bound public RemoteServer requests and chunks. Session-owned numeric IPv4
+  loopback servers may accept bodies up to the native signed-int bound while
+  ordinary servers retain the public limits.
+- Add request-local http_idle_timeout_ms, capped at five minutes, and preserve
+  fixed-phase transport diagnostics and SQLite result codes. Allow timeout
+  zero only for clear HTTP URLs with numeric IPv4 literals in 127/8.
+- Add opt-in per-connection push callbacks. Preflight the native sync traversal,
+  retain the planned hash set and overflow-checked totals, then replay that
+  fixed selection without a second destination-presence scan. Count
+  synchronous writes on success and HTTP writes after the whole batch is
+  acknowledged.
+- Retry oversized /get-chunks replies with smaller hash ranges, preserving
+  order and treating a single overlarge chunk as an error.
+- Preserve the 128 MiB decoded and encoded response bounds, strict chunk
+  extension and trailer grammar, and immediate stop at the final chunk.
 
-Cross-tree dependencies: the RemoteServer session-loopback option is consumed
-by the rusqdoltlite session-owned server integration. The push callback feeds
-logical chunk progress; the CBS integration separately reports physical block
-progress, authorization refresh, integrity checks, and storage failures. This
-patch applies to staged DoltLite sources only.
+The preflight uses syncChunksEx and syncProcessFetchedChunk in no-write mode.
+Transfer uses the same native traversal, verified writes, resume handling,
+interruption behavior, and leaf postconditions. No observer means the existing
+native transfer path.
 
+---
+diff --git a/doltlite.c b/doltlite.c
+index c95d8aa..f5789c3 100644
 --- a/doltlite.c
 +++ b/doltlite.c
-@@ -519912,6 +519912,13 @@
+@@ -558114,6 +558114,13 @@ int recordFromSortKeyBufferColl(
  
  /* #include "chunk_store.h" */
  
@@ -47,15 +44,14 @@ patch applies to staged DoltLite sources only.
 +    void*, int, sqlite3_int64, sqlite3_int64
 +);
 +
+ struct ProllyHashSet;
+ 
  typedef struct DoltliteRemote DoltliteRemote;
- struct DoltliteRemote {
-   int (*xGetChunk)(DoltliteRemote*, const ProllyHash*, u8**, int*);
-@@ -519943,8 +519950,127 @@
+@@ -558161,10 +558168,22 @@ struct DoltliteRemote {
    ** instead of honouring busy_timeout. */
    int (*xBusy)(void*);
    void *pBusyArg;
-+  /* Optional source-connection scoped push progress observer. */
-+  sqlite3 *pPushProgressDb;
++  /* Optional connection-scoped observer for successful push transfers. */
 +  void *pPushProgressCtx;
 +  DoltlitePushProgressCallback xPushProgress;
 +  sqlite3_int64 nPushPlannedChunks;
@@ -63,9 +59,238 @@ patch applies to staged DoltLite sources only.
 +  sqlite3_int64 nPushAcknowledgedChunks;
 +  sqlite3_int64 nPushAcknowledgedBytes;
 +  int bPushPutsAckOnFlush;
+   sqlite3 *db;
    char zMissingChunkError[96];
  };
+ 
++static int doltliteProgressInterrupted(DoltliteRemote *pRemote){
++  return pRemote && pRemote->db && sqlite3_is_interrupted(pRemote->db);
++}
 +
+ static inline int doltliteRemotePersistRefs(ChunkStore *cs){
+   int rc = chunkStoreSerializeRefs(cs);
+   if( rc==SQLITE_OK ) rc = chunkStoreCommit(cs);
+@@ -641993,6 +642012,42 @@ struct SyncBatchBuf {
+   int anData[SYNC_BATCH_SIZE];
+ };
+ 
++typedef struct SyncPushPlan SyncPushPlan;
++struct SyncPushPlan {
++  ProllyHashSet hashes;
++  sqlite3_int64 nChunks;
++  sqlite3_int64 nBytes;
++  int bResumeScan;
++};
++
++static int syncPushPlanInit(SyncPushPlan *pPlan){
++  memset(pPlan, 0, sizeof(*pPlan));
++  return prollyHashSetInit(&pPlan->hashes, 256);
++}
++
++static void syncPushPlanFree(SyncPushPlan *pPlan){
++  prollyHashSetFree(&pPlan->hashes);
++  memset(pPlan, 0, sizeof(*pPlan));
++}
++
++static int syncPushPlanAdd(
++  SyncPushPlan *pPlan,
++  const ProllyHash *pHash,
++  int nData
++){
++  int rc;
++  if( nData<0 || pPlan->nChunks==0x7fffffffffffffffLL
++   || pPlan->nBytes>0x7fffffffffffffffLL-nData ){
++    return SQLITE_TOOBIG;
++  }
++  if( prollyHashSetContains(&pPlan->hashes, pHash) ) return SQLITE_OK;
++  rc = prollyHashSetAdd(&pPlan->hashes, pHash);
++  if( rc!=SQLITE_OK ) return rc;
++  pPlan->nChunks++;
++  pPlan->nBytes += nData;
++  return SQLITE_OK;
++}
++
+ /* Fetched chunk must hash to the requested address, else wrong bytes are
+ ** stored under their own hash and still walked by syncEnqueueChildren. */
+ static int syncVerifyFetchedChunk(
+@@ -642043,6 +642098,17 @@ static int syncMissingChunk(DoltliteRemote *pRemote, const ProllyHash *pHash){
+   return SQLITE_NOTFOUND;
+ }
+ 
++static void doltlitePushProgressReportPlan(
++  DoltliteRemote *pRemote,
++  sqlite3_int64 nChunks,
++  sqlite3_int64 nBytes
++);
++static void doltlitePushProgressReportAcknowledged(
++  DoltliteRemote *pRemote,
++  sqlite3_int64 nChunks,
++  sqlite3_int64 nBytes
++);
++
+ static int syncProcessFetchedChunk(
+   DoltliteRemote *pSrc,
+   DoltliteRemote *pDst,
+@@ -642052,21 +642118,32 @@ static int syncProcessFetchedChunk(
+   int nData,
+   SyncQueue *pQueue,
+   ProllyHashSet *pSeen,
+-  ProllyHashSet *pLeaves
++  ProllyHashSet *pLeaves,
++  SyncPushPlan *pPlan,
++  int bPlanOnly,
++  int bDataFromSrc
+ ){
+   int rc = SQLITE_OK;
+-  int bVerified = pSrc->bGetVerifies && pData && nData>=0;
+-  if( !bVerified && (!bPut || !pDst->bPutVerifies) ){
++  int bVerified = bDataFromSrc ? pSrc->bGetVerifies : pDst->bGetVerifies;
++  bVerified = bVerified && pData && nData>=0;
++  if( !bVerified && (bPlanOnly || !bPut || !pDst->bPutVerifies) ){
+     rc = syncVerifyFetchedChunk(pHash, pData, nData);
+     if( rc!=SQLITE_OK ) return rc;
+     bVerified = 1;
+   }
+-  if( bPut ){
++  if( bPut && bPlanOnly ){
++    rc = syncPushPlanAdd(pPlan, pHash, nData);
++  }else if( bPut ){
+     if( bVerified && pDst->xPutChunkVerified ){
+       rc = pDst->xPutChunkVerified(pDst, pHash, pData, nData);
+     }else{
+       rc = pDst->xPutChunk(pDst, pHash, pData, nData);
+     }
++    if( rc==SQLITE_OK && pDst->xPushProgress
++     && !pDst->bPushPutsAckOnFlush ){
++      doltlitePushProgressReportAcknowledged(pDst, 1, nData);
++      if( doltliteProgressInterrupted(pDst) ) return SQLITE_INTERRUPT;
++    }
+   }
+   if( rc==SQLITE_OK ){
+     int nChild = 0;
+@@ -642080,13 +642157,15 @@ static int syncProcessFetchedChunk(
+ 
+ /* pDstRefs, when set, holds the destination's refs: roots that are
+ ** already published ref targets skip the partial-put resume scan. */
+-int syncChunks(
++static int syncChunksEx(
+   DoltliteRemote *pSrc,
+   DoltliteRemote *pDst,
+   ProllyHash *aRoots,
+   int nRoots,
+   const ChunkStore *pDstRefs,
+-  ProllyHashSet *pLeaves
++  ProllyHashSet *pLeaves,
++  SyncPushPlan *pPlan,
++  int bPlanOnly
+ ){
+   SyncQueue queue;
+   ProllyHashSet seen;
+@@ -642132,11 +642211,20 @@ int syncChunks(
+     }
+     if( nBatch == 0 ) break;
+ 
+-    rc = pDst->xHasChunks(pDst, pB->aBatch, nBatch, pB->aPresent);
+-    if( rc!=SQLITE_OK ) break;
+-    if( bFirstBatch && pDst->bForceResumeScan ){
++    if( pPlan && !bPlanOnly ){
++      for(i=0; i<nBatch; i++){
++        pB->aPresent[i] = !prollyHashSetContains(&pPlan->hashes, &pB->aBatch[i]);
++      }
++    }else{
++      rc = pDst->xHasChunks(pDst, pB->aBatch, nBatch, pB->aPresent);
++      if( rc!=SQLITE_OK ) break;
++    }
++    if( bFirstBatch && pPlan && !bPlanOnly ){
++      bResumeScan = pPlan->bResumeScan;
++      if( pDst->bForceResumeScan ) pDst->bForceResumeScan = 0;
++    }else if( bFirstBatch && pDst->bForceResumeScan ){
+       bResumeScan = 1;
+-      pDst->bForceResumeScan = 0;
++      if( !(pPlan && bPlanOnly) ) pDst->bForceResumeScan = 0;
+     }else if( bFirstBatch && pDst->bResumePartialPuts ){
+       for(i=0; i<nBatch; i++){
+         if( pB->aPresent[i]
+@@ -642146,6 +642234,9 @@ int syncChunks(
+         }
+       }
+     }
++    if( bFirstBatch && pPlan && bPlanOnly ){
++      pPlan->bResumeScan = bResumeScan;
++    }
+     bFirstBatch = 0;
+ 
+     /* A resumed partial put may have persisted a parent before missing
+@@ -642171,7 +642262,8 @@ int syncChunks(
+           }else{
+             rc = syncProcessFetchedChunk(pSrc, pDst, &pB->aFetch[i], pB->aPut[i],
+                                          pB->apData[i], pB->anData[i],
+-                                         &queue, &seen, pLeaves);
++                                         &queue, &seen, pLeaves, pPlan,
++                                         bPlanOnly, 1);
+           }
+         }
+         for(i=0; i<nFetch; i++) sqlite3_free(pB->apData[i]);
+@@ -642185,7 +642277,8 @@ int syncChunks(
+           }
+           if( rc==SQLITE_OK ){
+             rc = syncProcessFetchedChunk(pSrc, pDst, &pB->aFetch[i], pB->aPut[i],
+-                                         data, nData, &queue, &seen, pLeaves);
++                                         data, nData, &queue, &seen, pLeaves,
++                                         pPlan, bPlanOnly, 1);
+           }
+           sqlite3_free(data);
+         }
+@@ -642203,6 +642296,45 @@ int syncChunks(
+   return rc;
+ }
+ 
++int syncChunks(
++  DoltliteRemote *pSrc,
++  DoltliteRemote *pDst,
++  ProllyHash *aRoots,
++  int nRoots,
++  const ChunkStore *pDstRefs,
++  ProllyHashSet *pLeaves
++){
++  return syncChunksEx(pSrc, pDst, aRoots, nRoots, pDstRefs, pLeaves, 0, 0);
++}
++
++static int doltliteSyncChunksWithPushProgress(
++  DoltliteRemote *pSrc,
++  DoltliteRemote *pDst,
++  ProllyHash *aRoots,
++  int nRoots,
++  const ChunkStore *pDstRefs,
++  ProllyHashSet *pLeaves
++){
++  SyncPushPlan plan;
++  int rc;
++  if( !pDst->xPushProgress ){
++    return syncChunks(pSrc, pDst, aRoots, nRoots, pDstRefs, pLeaves);
++  }
++  rc = syncPushPlanInit(&plan);
++  if( rc!=SQLITE_OK ) return rc;
++  rc = syncChunksEx(pSrc, pDst, aRoots, nRoots, pDstRefs, 0, &plan, 1);
++  if( rc==SQLITE_OK ){
++    doltlitePushProgressReportPlan(pDst, plan.nChunks, plan.nBytes);
++    if( doltliteProgressInterrupted(pDst) ) rc = SQLITE_INTERRUPT;
++    if( rc==SQLITE_OK ){
++      rc = syncChunksEx(pSrc, pDst, aRoots, nRoots, pDstRefs, pLeaves,
++                        &plan, 0);
++    }
++  }
++  syncPushPlanFree(&plan);
++  return rc;
++}
++
+ /* FsRemote and LocalAsRemote both start with this prefix so chunk/refs
+ ** reads, locking, and scoped refs checks share one implementation. */
+ typedef struct RemoteStoreHdr RemoteStoreHdr;
+@@ -642320,6 +642452,107 @@ int doltliteRemoteInterrupted(DoltliteRemote *p){
+       && !doltliteVcInterruptDeferred(p->db, 0);
+ }
+ 
 +typedef struct DoltlitePushProgressRegistration DoltlitePushProgressRegistration;
 +struct DoltlitePushProgressRegistration {
 +  void *pContext;
@@ -109,6 +334,7 @@ patch applies to staged DoltLite sources only.
 +  void *pContext
 +){
 +  DoltlitePushProgressRegistration *pRegistration;
++  int rc;
 +  if( !db || !pContext ) return SQLITE_MISUSE;
 +  sqlite3_mutex_enter(db->mutex);
 +  pRegistration = sqlite3_get_clientdata(db, DOLTLITE_PUSH_PROGRESS_CLIENTDATA);
@@ -116,13 +342,11 @@ patch applies to staged DoltLite sources only.
 +    sqlite3_mutex_leave(db->mutex);
 +    return SQLITE_MISUSE;
 +  }
-+  {
-+    int rc = sqlite3_set_clientdata(
-+        db, DOLTLITE_PUSH_PROGRESS_CLIENTDATA, 0, 0
-+    );
-+    sqlite3_mutex_leave(db->mutex);
-+    return rc;
-+  }
++  rc = sqlite3_set_clientdata(
++      db, DOLTLITE_PUSH_PROGRESS_CLIENTDATA, 0, 0
++  );
++  sqlite3_mutex_leave(db->mutex);
++  return rc;
 +}
 +
 +static void doltlitePushProgressAttach(sqlite3 *db, DoltliteRemote *pRemote){
@@ -130,7 +354,6 @@ patch applies to staged DoltLite sources only.
 +  if( !db || !pRemote ) return;
 +  pRegistration = sqlite3_get_clientdata(db, DOLTLITE_PUSH_PROGRESS_CLIENTDATA);
 +  if( pRegistration ){
-+    pRemote->pPushProgressDb = db;
 +    pRemote->pPushProgressCtx = pRegistration->pContext;
 +    pRemote->xPushProgress = pRegistration->xCallback;
 +  }
@@ -164,439 +387,155 @@ patch applies to staged DoltLite sources only.
 +  pRemote->nPushAcknowledgedChunks += nChunks;
 +  pRemote->nPushAcknowledgedBytes += nBytes;
 +  pRemote->xPushProgress(
-+      pRemote->pPushProgressCtx,
-+      DOLTLITE_PUSH_PROGRESS_UPLOADED,
-+      pRemote->nPushAcknowledgedChunks,
-+      pRemote->nPushAcknowledgedBytes
++      pRemote->pPushProgressCtx, DOLTLITE_PUSH_PROGRESS_UPLOADED,
++      pRemote->nPushAcknowledgedChunks, pRemote->nPushAcknowledgedBytes
 +  );
 +}
 +
-+static int doltlitePushProgressInterrupted(DoltliteRemote *pRemote){
-+  return pRemote && pRemote->pPushProgressDb
-+      && sqlite3_is_interrupted(pRemote->pPushProgressDb);
-+}
- 
- static inline int doltliteRemotePersistRefs(ChunkStore *cs){
-   int rc = chunkStoreSerializeRefs(cs);
-@@ -585440,6 +585566,278 @@
-   return syncChunks(pSrc, pDst, aRoots, nRoots, 0);
+ void doltliteRemoteInstalled(DoltliteRemote *p){
+   if( p->db ) doltliteVcCommandInstalled(p->db);
  }
- 
-+typedef struct SyncPushPlanEntry SyncPushPlanEntry;
-+struct SyncPushPlanEntry {
-+  ProllyHash hash;
-+  int nData;
-+};
-+
-+typedef struct SyncPushPlan SyncPushPlan;
-+struct SyncPushPlan {
-+  SyncPushPlanEntry *aEntry;
-+  int nEntry;
-+  int nAlloc;
-+  sqlite3_int64 nBytes;
-+};
-+
-+static void syncPushPlanFree(SyncPushPlan *pPlan){
-+  sqlite3_free(pPlan->aEntry);
-+  memset(pPlan, 0, sizeof(*pPlan));
-+}
-+
-+static int syncPushPlanAppend(
-+  SyncPushPlan *pPlan,
-+  const ProllyHash *pHash,
-+  int nData
-+){
-+  if( nData<0 || pPlan->nBytes>0x7fffffffffffffffLL-nData ){
-+    return SQLITE_TOOBIG;
-+  }
-+  if( pPlan->nEntry==0x7fffffff ) return SQLITE_TOOBIG;
-+  if( pPlan->nEntry==pPlan->nAlloc ){
-+    int nNext;
-+    SyncPushPlanEntry *aNew;
-+    if( pPlan->nAlloc==0 ){
-+      nNext = 128;
-+    }else if( pPlan->nAlloc>0x7fffffff/2 ){
-+      nNext = 0x7fffffff;
-+    }else{
-+      nNext = pPlan->nAlloc*2;
-+    }
-+    aNew = sqlite3_realloc64(
-+        pPlan->aEntry, (sqlite3_uint64)nNext*sizeof(*aNew)
-+    );
-+    if( !aNew ) return SQLITE_NOMEM;
-+    pPlan->aEntry = aNew;
-+    pPlan->nAlloc = nNext;
-+  }
-+  memcpy(&pPlan->aEntry[pPlan->nEntry].hash, pHash, sizeof(*pHash));
-+  pPlan->aEntry[pPlan->nEntry].nData = nData;
-+  pPlan->nEntry++;
-+  pPlan->nBytes += nData;
-+  return SQLITE_OK;
-+}
-+
-+/* Make the same reachability/resume decision as doltliteSyncChunks, but keep
-+** only each missing hash and payload length. Never retain chunk payloads. */
-+static int syncBuildPushPlan(
-+  DoltliteRemote *pSrc,
-+  DoltliteRemote *pDst,
-+  ProllyHash *aRoots,
-+  int nRoots,
-+  const ChunkStore *pDstRefs,
-+  SyncPushPlan *pPlan
-+){
-+  SyncQueue queue;
-+  ProllyHashSet seen;
-+  SyncBatchBuf *pB = 0;
-+  int bFirstBatch = 1;
-+  int bResumeScan = 0;
-+  int bQueueInit = 0;
-+  int bSeenInit = 0;
-+  int rc;
-+  int i;
-+
-+  memset(&queue, 0, sizeof(queue));
-+  memset(&seen, 0, sizeof(seen));
-+  pB = sqlite3_malloc64(sizeof(*pB));
-+  if( !pB ) return SQLITE_NOMEM;
-+  rc = syncQueueInit(&queue);
-+  if( rc!=SQLITE_OK ) goto plan_done;
-+  bQueueInit = 1;
-+  rc = prollyHashSetInit(&seen, 256);
-+  if( rc!=SQLITE_OK ) goto plan_done;
-+  bSeenInit = 1;
-+  for(i=0; i<nRoots && rc==SQLITE_OK; i++){
-+    if( !prollyHashIsEmpty(&aRoots[i])
-+     && !prollyHashSetContains(&seen, &aRoots[i]) ){
-+      rc = prollyHashSetAdd(&seen, &aRoots[i]);
-+      if( rc==SQLITE_OK ) rc = syncQueuePush(&queue, &aRoots[i]);
-+    }
-+  }
-+  while( rc==SQLITE_OK && syncQueuePending(&queue)>0 ){
-+    int nBatch = 0;
-+    if( doltlitePushProgressInterrupted(pDst) ){
-+      rc = SQLITE_INTERRUPT;
-+      break;
-+    }
-+    while( nBatch<SYNC_BATCH_SIZE
-+        && syncQueuePop(&queue, &pB->aBatch[nBatch]) ){
-+      nBatch++;
-+    }
-+    if( nBatch==0 ) break;
-+    rc = pDst->xHasChunks(pDst, pB->aBatch, nBatch, pB->aPresent);
-+    if( rc!=SQLITE_OK ) break;
-+    if( bFirstBatch && pDst->bForceResumeScan ){
-+      bResumeScan = 1;
-+      pDst->bForceResumeScan = 0;
-+    }else if( bFirstBatch && pDst->bResumePartialPuts ){
-+      int bUnpublished = 0;
-+      bResumeScan = 1;
-+      for(i=0; i<nBatch; i++){
-+        if( !pB->aPresent[i] ){
-+          bResumeScan = 0;
-+          break;
-+        }
-+        if( !syncRootIsPublished(pDstRefs, &pB->aBatch[i]) ){
-+          bUnpublished = 1;
-+        }
-+      }
-+      if( !bUnpublished ) bResumeScan = 0;
-+    }
-+    bFirstBatch = 0;
-+    {
-+      int nFetch = 0;
-+      for(i=0; i<nBatch; i++){
-+        if( !pB->aPresent[i] || bResumeScan ){
-+          pB->aFetch[nFetch] = pB->aBatch[i];
-+          pB->aPut[nFetch] = !pB->aPresent[i];
-+          nFetch++;
-+        }
-+      }
-+      if( nFetch==0 ) continue;
-+      if( pSrc->xGetChunks ){
-+        memset(pB->apData, 0, sizeof(pB->apData[0])*nFetch);
-+        rc = pSrc->xGetChunks(
-+            pSrc,pB->aFetch,nFetch,pB->apData,pB->anData
-+        );
-+        for(i=0; i<nFetch && rc==SQLITE_OK; i++){
-+          if( !pB->apData[i] ){
-+            rc = SQLITE_NOTFOUND;
-+            break;
-+          }
-+          rc = syncVerifyFetchedChunk(
-+              &pB->aFetch[i],pB->apData[i],pB->anData[i]
-+          );
-+          if( rc==SQLITE_OK && pB->aPut[i] ){
-+            rc = syncPushPlanAppend(
-+                pPlan,&pB->aFetch[i],pB->anData[i]
-+            );
-+          }
-+          if( rc==SQLITE_OK ){
-+            rc = syncEnqueueChildren(
-+                pB->apData[i],pB->anData[i],&queue,&seen
-+            );
-+          }
-+        }
-+        for(i=0; i<nFetch; i++) sqlite3_free(pB->apData[i]);
-+      }else{
-+        for(i=0; i<nFetch && rc==SQLITE_OK; i++){
-+          u8 *pData = 0;
-+          int nData = 0;
-+          rc = pSrc->xGetChunk(pSrc,&pB->aFetch[i],&pData,&nData);
-+          if( rc==SQLITE_OK ){
-+            rc = syncVerifyFetchedChunk(&pB->aFetch[i],pData,nData);
-+          }
-+          if( rc==SQLITE_OK && pB->aPut[i] ){
-+            rc = syncPushPlanAppend(pPlan,&pB->aFetch[i],nData);
-+          }
-+          if( rc==SQLITE_OK ){
-+            rc = syncEnqueueChildren(pData,nData,&queue,&seen);
-+          }
-+          sqlite3_free(pData);
-+        }
-+      }
-+    }
-+  }
-+plan_done:
-+  if( bSeenInit ) prollyHashSetFree(&seen);
-+  if( bQueueInit ) syncQueueFree(&queue);
-+  sqlite3_free(pB);
-+  return rc;
-+}
-+
-+static int syncUploadPushPlan(
-+  DoltliteRemote *pSrc,
-+  DoltliteRemote *pDst,
-+  const SyncPushPlan *pPlan
-+){
-+  int offset;
-+  int rc = SQLITE_OK;
-+  for(offset=0; offset<pPlan->nEntry && rc==SQLITE_OK; ){
-+    int nBatch = pPlan->nEntry-offset;
-+    int i;
-+    if( doltlitePushProgressInterrupted(pDst) ) return SQLITE_INTERRUPT;
-+    if( nBatch>SYNC_BATCH_SIZE ) nBatch = SYNC_BATCH_SIZE;
-+    if( pSrc->xGetChunks ){
-+      u8 *apData[SYNC_BATCH_SIZE];
-+      int anData[SYNC_BATCH_SIZE];
-+      ProllyHash aHash[SYNC_BATCH_SIZE];
-+      memset(apData, 0, sizeof(apData));
-+      for(i=0; i<nBatch; i++){
-+        memcpy(&aHash[i], &pPlan->aEntry[offset+i].hash, sizeof(ProllyHash));
-+      }
-+      rc = pSrc->xGetChunks(pSrc,aHash,nBatch,apData,anData);
-+      for(i=0; i<nBatch && rc==SQLITE_OK; i++){
-+        if( !apData[i] ){
-+          rc = SQLITE_NOTFOUND;
-+          break;
-+        }
-+        rc = syncVerifyFetchedChunk(&aHash[i],apData[i],anData[i]);
-+        if( rc==SQLITE_OK && anData[i]!=pPlan->aEntry[offset+i].nData ){
-+          rc = SQLITE_CORRUPT;
-+        }
-+        if( rc==SQLITE_OK ){
-+          rc = pDst->xPutChunk(pDst,&aHash[i],apData[i],anData[i]);
-+        }
-+        if( rc==SQLITE_OK && !pDst->bPushPutsAckOnFlush ){
-+          doltlitePushProgressReportAcknowledged(pDst,1,anData[i]);
-+          if( doltlitePushProgressInterrupted(pDst) ) rc = SQLITE_INTERRUPT;
-+        }
-+      }
-+      for(i=0; i<nBatch; i++) sqlite3_free(apData[i]);
-+    }else{
-+      for(i=0; i<nBatch && rc==SQLITE_OK; i++){
-+        const SyncPushPlanEntry *pEntry = &pPlan->aEntry[offset+i];
-+        u8 *pData = 0;
-+        int nData = 0;
-+        rc = pSrc->xGetChunk(pSrc,&pEntry->hash,&pData,&nData);
-+        if( rc==SQLITE_OK ){
-+          rc = syncVerifyFetchedChunk(&pEntry->hash,pData,nData);
-+        }
-+        if( rc==SQLITE_OK && nData!=pEntry->nData ) rc = SQLITE_CORRUPT;
-+        if( rc==SQLITE_OK ){
-+          rc = pDst->xPutChunk(pDst,&pEntry->hash,pData,nData);
-+        }
-+        if( rc==SQLITE_OK && !pDst->bPushPutsAckOnFlush ){
-+          doltlitePushProgressReportAcknowledged(pDst,1,nData);
-+          if( doltlitePushProgressInterrupted(pDst) ) rc = SQLITE_INTERRUPT;
-+        }
-+        sqlite3_free(pData);
-+      }
-+    }
-+    offset += nBatch;
-+  }
-+  return rc;
-+}
-+
-+static int doltliteSyncChunksWithPushProgress(
-+  DoltliteRemote *pSrc,
-+  DoltliteRemote *pDst,
-+  ProllyHash *aRoots,
-+  int nRoots,
-+  const ChunkStore *pDstRefs
-+){
-+  SyncPushPlan plan;
-+  int rc;
-+  memset(&plan, 0, sizeof(plan));
-+  if( !pDst->xPushProgress ){
-+    return syncChunks(pSrc,pDst,aRoots,nRoots,pDstRefs);
-+  }
-+  rc = syncBuildPushPlan(pSrc,pDst,aRoots,nRoots,pDstRefs,&plan);
-+  if( rc==SQLITE_OK ){
-+    doltlitePushProgressReportPlan(pDst,plan.nEntry,plan.nBytes);
-+    if( doltlitePushProgressInterrupted(pDst) ) rc = SQLITE_INTERRUPT;
-+    if( rc==SQLITE_OK ) rc = syncUploadPushPlan(pSrc,pDst,&plan);
-+    if( rc==SQLITE_OK && doltlitePushProgressInterrupted(pDst) ){
-+      rc = SQLITE_INTERRUPT;
-+    }
-+  }
-+  syncPushPlanFree(&plan);
-+  return rc;
-+}
-+
-+
- /* FsRemote and LocalAsRemote both start with the vtable then ChunkStore*,
- ** so chunk/refs reads can use one cast. */
- typedef struct RemoteStoreHdr RemoteStoreHdr;
-@@ -587066,6 +587464,7 @@
+@@ -643850,6 +644083,7 @@ int doltlitePushAs(
      if( noOp ){
        rc = pRemote->xCheckRefsIf(pRemote, &expectedRefsHash, zRef, bForce,
                                    refsData, nRefsData);
-+      if( rc==SQLITE_OK ) doltlitePushProgressReportPlan(pRemote,0,0);
++      if( rc==SQLITE_OK ) doltlitePushProgressReportPlan(pRemote, 0, 0);
        goto push_done;
      }
      sqlite3_free(refsData);
-@@ -587086,7 +587485,10 @@
-         rc = SQLITE_NOMEM;
+@@ -643860,6 +644094,10 @@ int doltlitePushAs(
          goto push_done;
        }
--      rc = syncChunks(pLocalSrc, pRemote, &localCommit, 1, &refs);
-+      rc = pRemote->xPushProgress
-+          ? doltliteSyncChunksWithPushProgress(
-+                pLocalSrc, pRemote, &localCommit, 1, &refs)
-+          : syncChunks(pLocalSrc, pRemote, &localCommit, 1, &refs);
+       rc = chunkStoreDeleteBranch(&refs, zBranch);
++      if( rc==SQLITE_OK ){
++        doltlitePushProgressReportPlan(pRemote, 0, 0);
++        if( doltliteProgressInterrupted(pRemote) ) rc = SQLITE_INTERRUPT;
++      }
+     }else{
+       DoltliteRemote *pLocalSrc = doltliteLocalAsRemote(pLocal, pRemote);
+       const SequenceRef *aSeq = 0;
+@@ -643873,7 +644111,9 @@ int doltlitePushAs(
+       rc = prollyHashSetInit(&leaves, 1024);
+       if( rc==SQLITE_OK ){
+         bHaveLeaves = 1;
+-        rc = syncChunks(pLocalSrc, pRemote, &localCommit, 1, &refs, &leaves);
++        rc = doltliteSyncChunksWithPushProgress(
++            pLocalSrc, pRemote, &localCommit, 1, &refs, &leaves
++        );
+       }
        pLocalSrc->xClose(pLocalSrc);
        if( rc!=SQLITE_OK ) goto push_done;
-       {
-@@ -587120,6 +587522,9 @@
-     if( rc==SQLITE_OK ){
-       doltliteTestCrashFinalize("push");
-       rc = pRemote->xCommit(pRemote);
-+      if( rc==SQLITE_OK && bDelete ){
-+        doltlitePushProgressReportPlan(pRemote,0,0);
-+      }
+@@ -643994,6 +644234,7 @@ static int remoteUpdateTag(
+   if( bDelete ){
+     if( bLease ){
+       rc = pOriginalTag ? SQLITE_MISMATCH : SQLITE_OK;
++      if( rc==SQLITE_OK ) doltlitePushProgressReportPlan(pRemote, 0, 0);
+       goto tag_done;
      }
- 
- push_done:
-@@ -587168,6 +587573,7 @@
-   if( rc!=SQLITE_OK ) goto tag_done;
-   pOriginalTag = remoteFindTag(&originalRefs, zTag);
-   if( pOriginalTag && scopedTagsMatch(pLocalTag, 1, pOriginalTag, 1) ){
-+    doltlitePushProgressReportPlan(pRemote,0,0);
-     goto tag_done;
+     if( !pOriginalTag ){
+@@ -644002,6 +644243,7 @@ static int remoteUpdateTag(
+     }
+   }else{
+     if( pOriginalTag && scopedTagEq(&localTag, pOriginalTag) ){
++      doltlitePushProgressReportPlan(pRemote, 0, 0);
+       goto tag_done;
+     }
+     if( bLease && pOriginalTag ){
+@@ -644010,6 +644252,14 @@ static int remoteUpdateTag(
+     }
    }
  
-@@ -587188,8 +587594,10 @@
-       rc = SQLITE_NOMEM;
-       break;
++  if( bDelete ){
++    doltlitePushProgressReportPlan(pRemote, 0, 0);
++    if( doltliteProgressInterrupted(pRemote) ){
++      rc = SQLITE_INTERRUPT;
++      goto tag_done;
++    }
++  }
++
+   for(attempt=0; attempt<64; attempt++){
+     ChunkStore nextRefs;
+     const TagRef *pCurrentTag;
+@@ -644031,8 +644281,10 @@ static int remoteUpdateTag(
+       rc = prollyHashSetInit(&leaves, 1024);
+       if( rc==SQLITE_OK ){
+         bHaveLeaves = 1;
+-        rc = syncChunks(pLocalSrc, pRemote, &localTag.commitHash, 1,
+-                        &originalRefs, &leaves);
++        rc = doltliteSyncChunksWithPushProgress(
++            pLocalSrc, pRemote, &localTag.commitHash, 1,
++            &originalRefs, &leaves
++        );
+       }
+       pLocalSrc->xClose(pLocalSrc);
      }
--    rc = syncChunks(pLocalSrc, pRemote, &tagCommit, 1,
--                              &originalRefs);
-+    rc = pRemote->xPushProgress
-+        ? doltliteSyncChunksWithPushProgress(
-+              pLocalSrc, pRemote, &tagCommit, 1, &originalRefs)
-+        : syncChunks(pLocalSrc, pRemote, &tagCommit, 1, &originalRefs);
-     pLocalSrc->xClose(pLocalSrc);
-     if( rc!=SQLITE_OK ) goto tag_attempt_done;
- 
-@@ -588919,6 +589327,7 @@
-     sqlite3_free(zDelete);
-     return rc ? rc : SQLITE_ERROR;
+@@ -644639,7 +644891,6 @@ static int remoteCloneImpl(
+   if( pbMissingBranch ) *pbMissingBranch = 0;
+   if( pbOccupied ) *pbOccupied = 0;
+   if( !zUrl ) return SQLITE_MISUSE;
+-
+   doltliteTestRunBeforeCloneRefsHook();
+   (void)remoteWaitForPauseFile("DOLTLITE_PAUSE_BEFORE_CLONE_REFS", 0, 0, 0);
+   rc = pRemote->xGetRefs(pRemote, &pRemoteRefs, &nRemoteRefs);
+@@ -646028,7 +646279,7 @@ static void doltCloneFunc(sqlite3_context *ctx, int argc, sqlite3_value **argv){
+     memset(&clonedCatHash, 0, sizeof(clonedCatHash));
+     if( clonePrepareEagerBranch(ctx, db, cs, &savedState, opts.zBranchOpt,
+                                 &zDefault, &clonedCatHash)!=SQLITE_OK ){
+-      return;
++        return;
+     }
+     if( zDefault ){
+       rc = chunkStoreSetDefaultBranch(cs, zDefault);
+@@ -646039,13 +646290,13 @@ static void doltCloneFunc(sqlite3_context *ctx, int argc, sqlite3_value **argv){
+       if( rc!=SQLITE_OK ){
+         remoteSqlFailAfterCloneCommit(ctx, db, cs, &savedState, rc,
+                                       "failed to record default branch");
+-        return;
++            return;
+       }
+     }
+     rc = doltliteRemotePersistRefs(cs);
+     if( rc!=SQLITE_OK ){
+       remoteSqlFailAfterCloneCommit(ctx, db, cs, &savedState, rc, 0);
+-      return;
++        return;
+     }
+     if( !prollyHashIsEmpty(&clonedCatHash) ){
+       doltliteAdoptRollbackBaseline(db, &clonedCatHash);
+@@ -646490,6 +646741,9 @@ static int pushAllTags(ChunkStore *cs, DoltliteRemote *pRemote, int bLease){
+       rc = SQLITE_OK;
+     }
+   }
++  if( rc==SQLITE_OK && nTag==0 ){
++    doltlitePushProgressReportPlan(pRemote, 0, 0);
++  }
+   doltliteFreeStringArray(azTag, nTag);
+   if( rc==SQLITE_OK && bStale ) rc = SQLITE_MISMATCH;
+   return rc;
+@@ -646624,6 +646878,7 @@ static int doltPushParsedFunc(
+     if( !rc ) rc = SQLITE_ERROR;
+     goto push_cleanup;
    }
 +  doltlitePushProgressAttach(db, pRemote);
  
-   if( bTagDelete ){
-     rc = doltliteDeleteRemoteTag(pRemote, zRef);
-@@ -588930,6 +589339,9 @@
-     rc = SQLITE_OK;
-     for(i=0; i<nTag && rc==SQLITE_OK; i++){
-       rc = doltlitePushTag(cs, pRemote, aTag[i].zName);
-+    }
-+    if( rc==SQLITE_OK && nTag==0 ){
-+      doltlitePushProgressReportPlan(pRemote,0,0);
-     }
-   }else if( zSrc ){
-     mutation.zRemote = zRemoteName;
-@@ -591152,6 +591564,8 @@
-   u8 *pUploadBuf;
-   i64 nUploadBuf;
-   i64 nUploadBufAlloc;
-+  sqlite3_int64 nPushBatchChunks;
-+  sqlite3_int64 nPushBatchBytes;
+   if( spec.bTagDelete ){
+     rc = doltliteDeleteRemoteTag(pRemote, spec.zRef, bLease);
+@@ -648435,7 +648690,7 @@ int doltliteCredsSqlRegister(sqlite3 *db){
  
-   u8 *pPendingRefs;
-   int nPendingRefs;
-@@ -591164,10 +591578,13 @@
- 
- static int httpPrepareAuth(HttpRemote*, const char*, const char*);
+ /* #include "sqliteInt.h" */
  
 -#define HTTP_RESP_MAX_BYTES ((i64)1024 * 1024 * 1024)
 +#define HTTP_RESP_MAX_BYTES ((i64)128 * 1024 * 1024)
- #define HTTP_HEADER_MAX_BYTES ((i64)64 * 1024)
- #define HTTP_UPLOAD_BATCH_MAX ((i64)16 * 1024 * 1024)
-+/* Idle time allowed without transport progress during an HTTP request. */
- #define HTTP_TIMEOUT_MS 30000
-+#define HTTP_CONNECT_TIMEOUT_MS 30000
-+#define HTTP_MAX_IDLE_TIMEOUT_MS (5 * 60 * 1000)
- #define HTTP_BUSY_RETRY_MAX 20
- #define HTTP_BUSY_RETRY_MS 50
  
-@@ -591187,6 +591604,15 @@
-   if( zMsg && zMsg[0] ){
-     p->zLastError = sqlite3_mprintf("%s", zMsg);
-   }
-+}
-+
-+/* Report only fixed phase names and configured limits.  Never include a URL,
-+** request header, response body, or credential in transport diagnostics. */
-+static void httpSetTransportError(HttpRemote *p, const char *zPhase){
-+  httpClearLastError(p);
-+  p->zLastError = sqlite3_mprintf(
-+      "%s failed (socket error; configured idle timeout %d ms)",
-+      zPhase, p->timeoutMs);
- }
+ int doltliteHttpBufReserve(u8 **pp, i64 *pnAlloc, i64 need, i64 maxBytes);
  
- static char *httpJsonStringField(const u8 *p, int n, const char *zKey){
-@@ -591388,7 +591814,9 @@
+@@ -648689,12 +648944,27 @@ enum HttpChunkedState {
+   HTTP_CHUNK_DONE
  };
  
- static int httpConnApplyDeadline(HttpConn *pConn){
--  i64 remaining = pConn->deadlineMs - doltliteMonotonicMs();
-+  i64 remaining;
-+  if( pConn->deadlineMs==0 ) return doltliteSocketSetTimeout(pConn->fd, 0);
-+  remaining = pConn->deadlineMs - doltliteMonotonicMs();
-   if( remaining<=0 ){ pConn->timedOut = 1; return 1; }
-   if( remaining>0x7fffffff ) remaining = 0x7fffffff;
-   return doltliteSocketSetTimeout(pConn->fd, (int)remaining);
-@@ -591401,7 +591829,6 @@
-   int timeoutMs
- ){
-   char zPort[16];
--  i64 deadlineMs = doltliteMonotonicMs() + timeoutMs;
-   int fd;
-   HttpConn *pConn;
- 
-@@ -591490,7 +591917,352 @@
-   int bodyStart;
-   int contentLength;
-   int closeConnection;
-+  int bChunked;
- };
-+
-+enum {
-+  HTTP_CHUNK_SIZE = 0,
-+  HTTP_CHUNK_SIZE_LF,
-+  HTTP_CHUNK_EXT_BEFORE_SEMI,
-+  HTTP_CHUNK_EXT_NAME_START,
++typedef enum HttpChunkExtState HttpChunkExtState;
++enum HttpChunkExtState {
++  HTTP_CHUNK_EXT_NAME_START = 0,
 +  HTTP_CHUNK_EXT_NAME,
 +  HTTP_CHUNK_EXT_NAME_OWS,
 +  HTTP_CHUNK_EXT_VALUE_START,
@@ -604,40 +543,25 @@ patch applies to staged DoltLite sources only.
 +  HTTP_CHUNK_EXT_TOKEN_VALUE_OWS,
 +  HTTP_CHUNK_EXT_QUOTED_VALUE,
 +  HTTP_CHUNK_EXT_QUOTED_ESCAPE,
-+  HTTP_CHUNK_EXT_QUOTED_END,
-+  HTTP_CHUNK_DATA,
-+  HTTP_CHUNK_DATA_CR,
-+  HTTP_CHUNK_DATA_LF,
-+  HTTP_CHUNK_TRAILER_START,
-+  HTTP_CHUNK_TRAILER_LINE,
-+  HTTP_CHUNK_TRAILER_LINE_LF,
-+  HTTP_CHUNK_TRAILER_END_LF,
-+  HTTP_CHUNK_DONE
++  HTTP_CHUNK_EXT_QUOTED_END
 +};
 +
-+typedef struct HttpChunkedDecoder HttpChunkedDecoder;
-+struct HttpChunkedDecoder {
-+  int state;
-+  int nSizeDigits;
-+  int nSizeLineBytes;
-+  int nTrailerLineBytes;
-+  int nTrailerNameBytes;
-+  int bTrailerColon;
-+  i64 nChunkSize;
-+  i64 nChunkRemaining;
-+  i64 nDecoded;
-+  i64 nWire;
-+  i64 nTrailerBytes;
-+};
-+
-+static int httpChunkedHexValue(u8 c){
-+  if( c>='0' && c<='9' ) return c-'0';
-+  if( c>='a' && c<='f' ) return c-'a'+10;
-+  if( c>='A' && c<='F' ) return c-'A'+10;
-+  return -1;
-+}
-+
-+static int httpTokenChar(u8 c){
+ typedef struct HttpChunkedParser HttpChunkedParser;
+ struct HttpChunkedParser {
+   HttpChunkedState state;
++  HttpChunkExtState extensionState;
+   uint64_t chunkSize;
+   i64 chunkRemain;
+   i64 totalBody;
++  i64 wireBody;
+   i64 lineBytes;
+   i64 trailerBytes;
+   int hasHexDigit;
+@@ -648714,6 +648984,118 @@ static int httpHexDigit(u8 c){
+   return -1;
+ }
+ 
++static int httpChunkTokenChar(u8 c){
 +  if( (c>='0' && c<='9') || (c>='A' && c<='Z')
 +   || (c>='a' && c<='z') ) return 1;
 +  switch( c ){
@@ -658,506 +582,220 @@ patch applies to staged DoltLite sources only.
 +  return c=='\t' || c==' ' || (c>=0x21 && c<=0x7e) || c>=0x80;
 +}
 +
-+static void httpChunkedDecoderInit(HttpChunkedDecoder *p){
-+  memset(p, 0, sizeof(*p));
-+  p->state = HTTP_CHUNK_SIZE;
-+}
-+
-+/* Feed new wire bytes once. A NULL output validates framing without copying. */
-+static int httpChunkedDecoderFeed(
-+  HttpChunkedDecoder *p,
-+  const u8 *pIn,
-+  int nIn,
-+  u8 *pOut,
-+  int nOutMax,
-+  int *pnOut,
-+  int *pbDone
-+){
-+  int i = 0;
-+  int nProduced = 0;
-+
-+  *pnOut = 0;
-+  *pbDone = 0;
-+  while( i<nIn ){
-+    int c = pIn[i];
-+
-+    if( p->state==HTTP_CHUNK_DONE ) return SQLITE_PROTOCOL;
-+    if( p->state==HTTP_CHUNK_DATA ){
-+      i64 nTake = nIn - i;
-+      if( nTake>p->nChunkRemaining ) nTake = p->nChunkRemaining;
-+      if( nTake>HTTP_RESP_MAX_BYTES-p->nWire
-+       || nTake>HTTP_RESP_MAX_BYTES-p->nDecoded ){
-+        return SQLITE_TOOBIG;
-+      }
-+      if( pOut && (i64)nProduced+nTake>nOutMax ) return SQLITE_TOOBIG;
-+      if( pOut ) memcpy(pOut+nProduced, pIn+i, (size_t)nTake);
-+      p->nWire += nTake;
-+      p->nDecoded += nTake;
-+      p->nChunkRemaining -= nTake;
-+      nProduced += (int)nTake;
-+      i += (int)nTake;
-+      if( p->nChunkRemaining==0 ) p->state = HTTP_CHUNK_DATA_CR;
-+      continue;
-+    }
-+
-+    if( p->nWire>=HTTP_RESP_MAX_BYTES ) return SQLITE_TOOBIG;
-+    p->nWire++;
-+    if( p->state<=HTTP_CHUNK_EXT_QUOTED_END ){
-+      if( p->nSizeLineBytes>=HTTP_HEADER_MAX_BYTES ){
-+        return SQLITE_TOOBIG;
-+      }
-+      p->nSizeLineBytes++;
-+    }
-+    if( p->state>=HTTP_CHUNK_TRAILER_START
-+     && p->state<=HTTP_CHUNK_TRAILER_END_LF ){
-+      if( p->nTrailerBytes>=HTTP_HEADER_MAX_BYTES ) return SQLITE_TOOBIG;
-+      p->nTrailerBytes++;
-+    }
-+
-+    switch( p->state ){
-+      case HTTP_CHUNK_SIZE: {
-+        int digit = httpChunkedHexValue((u8)c);
-+        if( digit>=0 ){
-+          if( p->nChunkSize>(HTTP_RESP_MAX_BYTES-digit)/16 ){
-+            return SQLITE_TOOBIG;
-+          }
-+          p->nChunkSize = p->nChunkSize*16 + digit;
-+          p->nSizeDigits++;
-+        }else if( c=='\r' && p->nSizeDigits>0 ){
-+          p->state = HTTP_CHUNK_SIZE_LF;
-+        }else if( c==';' && p->nSizeDigits>0 ){
-+          p->state = HTTP_CHUNK_EXT_NAME_START;
-+        }else if( (c==' ' || c=='\t') && p->nSizeDigits>0 ){
-+          p->state = HTTP_CHUNK_EXT_BEFORE_SEMI;
-+        }else{
-+          return SQLITE_PROTOCOL;
-+        }
-+        break;
-+      }
-+      case HTTP_CHUNK_SIZE_LF:
-+        if( c!='\n' ) return SQLITE_PROTOCOL;
-+        if( p->nChunkSize==0 ){
-+          p->state = HTTP_CHUNK_TRAILER_START;
-+          p->nTrailerBytes = 0;
-+        }else{
-+          if( p->nChunkSize>HTTP_RESP_MAX_BYTES-p->nDecoded ){
-+            return SQLITE_TOOBIG;
-+          }
-+          p->nChunkRemaining = p->nChunkSize;
-+          p->state = HTTP_CHUNK_DATA;
-+        }
-+        break;
-+      case HTTP_CHUNK_EXT_BEFORE_SEMI:
-+        if( c==' ' || c=='\t' ) break;
-+        if( c==';' ){
-+          p->state = HTTP_CHUNK_EXT_NAME_START;
-+          break;
-+        }
++/* Validate extensions as upstream's decoder consumes the chunk stream. */
++static int httpChunkExtensionFeed(HttpChunkedParser *p, u8 c){
++  switch( p->extensionState ){
++    case HTTP_CHUNK_EXT_NAME_START:
++      if( c==' ' || c=='\t' ) return SQLITE_OK;
++      if( !httpChunkTokenChar(c) ) return SQLITE_PROTOCOL;
++      p->extensionState = HTTP_CHUNK_EXT_NAME;
++      break;
++    case HTTP_CHUNK_EXT_NAME:
++      if( httpChunkTokenChar(c) ) break;
++      if( c=='=' ){
++        p->extensionState = HTTP_CHUNK_EXT_VALUE_START;
++      }else if( c==';' ){
++        p->extensionState = HTTP_CHUNK_EXT_NAME_START;
++      }else if( c==' ' || c=='\t' ){
++        p->extensionState = HTTP_CHUNK_EXT_NAME_OWS;
++      }else{
 +        return SQLITE_PROTOCOL;
-+      case HTTP_CHUNK_EXT_NAME_START:
-+        if( c==' ' || c=='\t' ) break;
-+        if( !httpTokenChar((u8)c) ) return SQLITE_PROTOCOL;
-+        p->state = HTTP_CHUNK_EXT_NAME;
-+        break;
-+      case HTTP_CHUNK_EXT_NAME:
-+        if( httpTokenChar((u8)c) ) break;
-+        if( c=='=' ){
-+          p->state = HTTP_CHUNK_EXT_VALUE_START;
-+        }else if( c==';' ){
-+          p->state = HTTP_CHUNK_EXT_NAME_START;
-+        }else if( c==' ' || c=='\t' ){
-+          p->state = HTTP_CHUNK_EXT_NAME_OWS;
-+        }else if( c=='\r' ){
-+          p->state = HTTP_CHUNK_SIZE_LF;
-+        }else{
-+          return SQLITE_PROTOCOL;
-+        }
-+        break;
-+      case HTTP_CHUNK_EXT_NAME_OWS:
-+        if( c==' ' || c=='\t' ) break;
-+        if( c=='=' ){
-+          p->state = HTTP_CHUNK_EXT_VALUE_START;
-+        }else if( c==';' ){
-+          p->state = HTTP_CHUNK_EXT_NAME_START;
-+        }else if( c=='\r' ){
-+          p->state = HTTP_CHUNK_SIZE_LF;
-+        }else{
-+          return SQLITE_PROTOCOL;
-+        }
-+        break;
-+      case HTTP_CHUNK_EXT_VALUE_START:
-+        if( c==' ' || c=='\t' ) break;
-+        if( httpTokenChar((u8)c) ){
-+          p->state = HTTP_CHUNK_EXT_TOKEN_VALUE;
-+        }else if( c=='"' ){
-+          p->state = HTTP_CHUNK_EXT_QUOTED_VALUE;
-+        }else{
-+          return SQLITE_PROTOCOL;
-+        }
-+        break;
-+      case HTTP_CHUNK_EXT_TOKEN_VALUE:
-+        if( httpTokenChar((u8)c) ) break;
-+        if( c==' ' || c=='\t' ){
-+          p->state = HTTP_CHUNK_EXT_TOKEN_VALUE_OWS;
-+        }else if( c==';' ){
-+          p->state = HTTP_CHUNK_EXT_NAME_START;
-+        }else if( c=='\r' ){
-+          p->state = HTTP_CHUNK_SIZE_LF;
-+        }else{
-+          return SQLITE_PROTOCOL;
-+        }
-+        break;
-+      case HTTP_CHUNK_EXT_TOKEN_VALUE_OWS:
-+        if( c==' ' || c=='\t' ) break;
-+        if( c==';' ){
-+          p->state = HTTP_CHUNK_EXT_NAME_START;
-+        }else if( c=='\r' ){
-+          p->state = HTTP_CHUNK_SIZE_LF;
-+        }else{
-+          return SQLITE_PROTOCOL;
-+        }
-+        break;
-+      case HTTP_CHUNK_EXT_QUOTED_VALUE:
-+        if( c=='"' ){
-+          p->state = HTTP_CHUNK_EXT_QUOTED_END;
-+        }else if( c==0x5c ){
-+          p->state = HTTP_CHUNK_EXT_QUOTED_ESCAPE;
-+        }else if( !httpChunkQuotedTextChar((u8)c) ){
-+          return SQLITE_PROTOCOL;
-+        }
-+        break;
-+      case HTTP_CHUNK_EXT_QUOTED_ESCAPE:
-+        if( !httpChunkQuotedPairChar((u8)c) ) return SQLITE_PROTOCOL;
-+        p->state = HTTP_CHUNK_EXT_QUOTED_VALUE;
-+        break;
-+      case HTTP_CHUNK_EXT_QUOTED_END:
-+        if( c==' ' || c=='\t' ) break;
-+        if( c==';' ){
-+          p->state = HTTP_CHUNK_EXT_NAME_START;
-+        }else if( c=='\r' ){
-+          p->state = HTTP_CHUNK_SIZE_LF;
-+        }else{
-+          return SQLITE_PROTOCOL;
-+        }
-+        break;
-+      case HTTP_CHUNK_DATA_CR:
-+        if( c!='\r' ) return SQLITE_PROTOCOL;
-+        p->state = HTTP_CHUNK_DATA_LF;
-+        break;
-+      case HTTP_CHUNK_DATA_LF:
-+        if( c!='\n' ) return SQLITE_PROTOCOL;
-+        p->state = HTTP_CHUNK_SIZE;
-+        p->nChunkSize = 0;
-+        p->nSizeDigits = 0;
-+        p->nSizeLineBytes = 0;
-+        break;
-+      case HTTP_CHUNK_TRAILER_START:
-+        if( c=='\r' ){
-+          p->state = HTTP_CHUNK_TRAILER_END_LF;
-+        }else if( c=='\n' || !httpTokenChar((u8)c) ){
-+          return SQLITE_PROTOCOL;
-+        }else{
-+          p->state = HTTP_CHUNK_TRAILER_LINE;
-+          p->nTrailerLineBytes = 1;
-+          p->nTrailerNameBytes = 1;
-+          p->bTrailerColon = 0;
-+        }
-+        break;
-+      case HTTP_CHUNK_TRAILER_LINE:
-+        if( p->nTrailerLineBytes>=HTTP_HEADER_MAX_BYTES ){
-+          return SQLITE_TOOBIG;
-+        }
-+        p->nTrailerLineBytes++;
-+        if( c=='\r' ){
-+          if( !p->bTrailerColon || p->nTrailerNameBytes==0 ){
-+            return SQLITE_PROTOCOL;
-+          }
-+          p->state = HTTP_CHUNK_TRAILER_LINE_LF;
-+        }else if( c=='\n' ){
-+          return SQLITE_PROTOCOL;
-+        }else if( !p->bTrailerColon ){
-+          if( c==':' ){
-+            if( p->nTrailerNameBytes==0 ) return SQLITE_PROTOCOL;
-+            p->bTrailerColon = 1;
-+          }else{
-+            if( !httpTokenChar((u8)c) ) return SQLITE_PROTOCOL;
-+            p->nTrailerNameBytes++;
-+          }
-+        }else if( (c<0x20 && c!='\t') || c==0x7f ){
-+          return SQLITE_PROTOCOL;
-+        }
-+        break;
-+      case HTTP_CHUNK_TRAILER_LINE_LF:
-+        if( c!='\n' ) return SQLITE_PROTOCOL;
-+        p->state = HTTP_CHUNK_TRAILER_START;
-+        break;
-+      case HTTP_CHUNK_TRAILER_END_LF:
-+        if( c!='\n' ) return SQLITE_PROTOCOL;
-+        p->state = HTTP_CHUNK_DONE;
-+        break;
-+      default:
++      }
++      break;
++    case HTTP_CHUNK_EXT_NAME_OWS:
++      if( c==' ' || c=='\t' ) break;
++      if( c=='=' ){
++        p->extensionState = HTTP_CHUNK_EXT_VALUE_START;
++      }else if( c==';' ){
++        p->extensionState = HTTP_CHUNK_EXT_NAME_START;
++      }else{
 +        return SQLITE_PROTOCOL;
-+    }
-+    i++;
++      }
++      break;
++    case HTTP_CHUNK_EXT_VALUE_START:
++      if( c==' ' || c=='\t' ) break;
++      if( httpChunkTokenChar(c) ){
++        p->extensionState = HTTP_CHUNK_EXT_TOKEN_VALUE;
++      }else if( c=='"' ){
++        p->extensionState = HTTP_CHUNK_EXT_QUOTED_VALUE;
++      }else{
++        return SQLITE_PROTOCOL;
++      }
++      break;
++    case HTTP_CHUNK_EXT_TOKEN_VALUE:
++      if( httpChunkTokenChar(c) ) break;
++      if( c==' ' || c=='\t' ){
++        p->extensionState = HTTP_CHUNK_EXT_TOKEN_VALUE_OWS;
++      }else if( c==';' ){
++        p->extensionState = HTTP_CHUNK_EXT_NAME_START;
++      }else{
++        return SQLITE_PROTOCOL;
++      }
++      break;
++    case HTTP_CHUNK_EXT_TOKEN_VALUE_OWS:
++      if( c==' ' || c=='\t' ) break;
++      if( c==';' ){
++        p->extensionState = HTTP_CHUNK_EXT_NAME_START;
++      }else{
++        return SQLITE_PROTOCOL;
++      }
++      break;
++    case HTTP_CHUNK_EXT_QUOTED_VALUE:
++      if( c=='"' ){
++        p->extensionState = HTTP_CHUNK_EXT_QUOTED_END;
++      }else if( c==0x5c ){
++        p->extensionState = HTTP_CHUNK_EXT_QUOTED_ESCAPE;
++      }else if( !httpChunkQuotedTextChar(c) ){
++        return SQLITE_PROTOCOL;
++      }
++      break;
++    case HTTP_CHUNK_EXT_QUOTED_ESCAPE:
++      if( !httpChunkQuotedPairChar(c) ) return SQLITE_PROTOCOL;
++      p->extensionState = HTTP_CHUNK_EXT_QUOTED_VALUE;
++      break;
++    case HTTP_CHUNK_EXT_QUOTED_END:
++      if( c==' ' || c=='\t' ) break;
++      if( c==';' ){
++        p->extensionState = HTTP_CHUNK_EXT_NAME_START;
++      }else{
++        return SQLITE_PROTOCOL;
++      }
++      break;
 +  }
-+  *pnOut = nProduced;
-+  *pbDone = p->state==HTTP_CHUNK_DONE;
 +  return SQLITE_OK;
 +}
 +
-+static int httpDecodeChunkedBody(
-+  const u8 *pIn,
-+  int nIn,
-+  u8 **ppOut,
-+  int *pnOut
-+){
-+  HttpChunkedDecoder decoder;
-+  u8 *pOut = 0;
-+  int nDecoded = 0;
-+  int bDone = 0;
-+  int rc;
-+
-+  *ppOut = 0;
-+  *pnOut = 0;
-+  if( nIn<0 || (i64)nIn>HTTP_RESP_MAX_BYTES ) return SQLITE_TOOBIG;
-+  pOut = sqlite3_malloc64((i64)nIn + 1);
-+  if( !pOut ) return SQLITE_NOMEM;
-+  httpChunkedDecoderInit(&decoder);
-+  rc = httpChunkedDecoderFeed(&decoder, pIn, nIn, pOut, nIn,
-+                              &nDecoded, &bDone);
-+  if( rc==SQLITE_OK && !bDone ) rc = SQLITE_PROTOCOL;
-+  if( rc!=SQLITE_OK ){
-+    sqlite3_free(pOut);
-+    return rc;
-+  }
-+  pOut[nDecoded] = 0;
-+  *ppOut = pOut;
-+  *pnOut = nDecoded;
-+  return SQLITE_OK;
++static int httpChunkExtensionComplete(HttpChunkedParser *p){
++  return p->extensionState==HTTP_CHUNK_EXT_NAME
++      || p->extensionState==HTTP_CHUNK_EXT_NAME_OWS
++      || p->extensionState==HTTP_CHUNK_EXT_TOKEN_VALUE
++      || p->extensionState==HTTP_CHUNK_EXT_TOKEN_VALUE_OWS
++      || p->extensionState==HTTP_CHUNK_EXT_QUOTED_END;
 +}
- 
- static int httpHeaderValueHasToken(
-   const u8 *zValue,
-@@ -591601,7 +592373,14 @@
-       pInfo->contentLength = (int)value;
-     }else if( httpHeaderNameEquals(
-                  pRaw+lineStart, colon-lineStart, "Transfer-Encoding") ){
-+      if( seenTransferEncoding ) return SQLITE_PROTOCOL;
-       seenTransferEncoding = 1;
-+      if( valueEnd-valueStart!=7
-+       || sqlite3_strnicmp(
-+            (const char*)pRaw+valueStart, "chunked", 7)!=0 ){
-+        return SQLITE_PROTOCOL;
-+      }
-+      pInfo->bChunked = 1;
-     }else if( httpHeaderNameEquals(
-                  pRaw+lineStart, colon-lineStart, "Connection")
-            && httpHeaderValueHasToken(
-@@ -591610,8 +592389,15 @@
-     }
-   }
- 
--  if( pInfo->bodyStart<0 || seenTransferEncoding ) return SQLITE_PROTOCOL;
--  if( pInfo->contentLength<0
-+  if( pInfo->bodyStart<0 ) return SQLITE_PROTOCOL;
-+  if( pInfo->bodyStart>HTTP_HEADER_MAX_BYTES ) return SQLITE_TOOBIG;
-+  if( pInfo->bChunked && seenContentLength ) return SQLITE_PROTOCOL;
-+  if( pInfo->bChunked
-+   && ((pInfo->status>=100 && pInfo->status<200)
-+       || pInfo->status==204 || pInfo->status==304) ){
-+    return SQLITE_PROTOCOL;
-+  }
-+  if( !pInfo->bChunked && pInfo->contentLength<0
-    && ((pInfo->status>=100 && pInfo->status<200)
-        || pInfo->status==204 || pInfo->status==304) ){
-     pInfo->contentLength = 0;
-@@ -591620,6 +592406,7 @@
- }
- 
- static int readHttpResponse(
-+  HttpRemote *pRemote,
-   HttpConn *conn,
++
+ static int httpChunkedAppend(
    u8 **ppOut,
-   int *pnOut,
-@@ -591629,8 +592416,11 @@
-   i64 nAlloc = 4096;
-   i64 nUsed = 0;
-   i64 nTarget = -1;
-+  i64 nBodyFed = 0;
-   i64 nMax = HTTP_HEADER_MAX_BYTES + HTTP_RESP_MAX_BYTES;
-+  int nHeaderScan = 0;
-   HttpResponseInfo info;
-+  HttpChunkedDecoder decoder;
-   int headersParsed = 0;
-   int rc = SQLITE_OK;
-   u8 *pBuf = sqlite3_malloc64(nAlloc);
-@@ -591644,7 +592434,10 @@
-   for(;;){
-     int n;
-     int nRead;
--    if( nTarget>=0 && nUsed==nTarget ) break;
-+    if( headersParsed && info.bChunked
-+     && decoder.state==HTTP_CHUNK_DONE ) break;
-+    if( headersParsed && !info.bChunked
-+     && nTarget>=0 && nUsed==nTarget ) break;
-     if( nUsed==nAlloc ){
-       u8 *pNew;
-       i64 nNew = nAlloc * 2;
-@@ -591662,17 +592455,26 @@
-       nAlloc = nNew;
-     }
-     nRead = (int)(nAlloc - nUsed);
--    if( nTarget>=0 && nTarget-nUsed<nRead ) nRead = (int)(nTarget-nUsed);
-+    if( headersParsed && !info.bChunked && nTarget>=0
-+     && nTarget-nUsed<nRead ){
-+      nRead = (int)(nTarget-nUsed);
+   i64 *pnOut,
+@@ -648743,6 +649125,10 @@ static int httpChunkedFeed(
+   if( nIn<0 ) return SQLITE_PROTOCOL;
+   while( i<nIn ){
+     u8 c = pIn[i];
++    if( p->state!=HTTP_CHUNK_DATA && p->state!=HTTP_CHUNK_DONE ){
++      if( p->wireBody>=HTTP_RESP_MAX_BYTES ) return SQLITE_TOOBIG;
++      p->wireBody++;
 +    }
-     n = httpConnRead(conn, pBuf+nUsed, nRead);
-     if( n<0 ){
-       *pTransportError = 1;
-+      httpSetTransportError(pRemote, "reading remote HTTP response");
-       rc = SQLITE_IOERR;
-       break;
-     }
-     if( n==0 ){
-       *pCloseConnection = 1;
--      if( !headersParsed || (nTarget>=0 && nUsed!=nTarget) ){
-+      if( !headersParsed
-+       || (info.bChunked && decoder.state!=HTTP_CHUNK_DONE)
-+       || (!info.bChunked && nTarget>=0 && nUsed!=nTarget) ){
-         *pTransportError = 1;
-+        httpSetLastError(pRemote, !headersParsed
-+            ? "remote closed the connection before sending HTTP response headers"
-+            : "remote closed the connection before completing the HTTP response body");
-         rc = SQLITE_PROTOCOL;
-       }
-       break;
-@@ -591680,32 +592482,92 @@
-     nUsed += n;
- 
-     if( !headersParsed ){
--      int i;
--      for(i=0; i+3<nUsed; i++){
--        if( pBuf[i]=='\r' && pBuf[i+1]=='\n'
--         && pBuf[i+2]=='\r' && pBuf[i+3]=='\n' ){
-+      while( (i64)nHeaderScan+3<nUsed ){
-+        if( pBuf[nHeaderScan]=='\r' && pBuf[nHeaderScan+1]=='\n'
-+         && pBuf[nHeaderScan+2]=='\r' && pBuf[nHeaderScan+3]=='\n' ){
-           rc = httpParseResponseHeaders(pBuf, (int)nUsed, &info);
--          if( rc!=SQLITE_OK ) break;
-+          if( rc!=SQLITE_OK ){
-+            if( rc==SQLITE_PROTOCOL ){
-+              httpSetLastError(pRemote, "remote returned malformed HTTP response headers");
-+            }
-+            break;
-+          }
-           headersParsed = 1;
-           *pCloseConnection = info.closeConnection;
--          if( info.contentLength>=0 ){
--            nTarget = (i64)info.bodyStart + info.contentLength;
--            if( nTarget>nMax ) rc = SQLITE_TOOBIG;
--            if( nUsed>nTarget ) rc = SQLITE_PROTOCOL;
-+          if( info.bChunked ){
-+            httpChunkedDecoderInit(&decoder);
-+          }else if( info.contentLength>=0 ){
-+            if( (i64)info.bodyStart
-+                > nMax-(i64)info.contentLength ){
-+              rc = SQLITE_TOOBIG;
-+            }else{
-+              nTarget = (i64)info.bodyStart + info.contentLength;
-+              if( nUsed>nTarget ) rc = SQLITE_PROTOCOL;
-+            }
-           }
-           break;
-         }
-+        nHeaderScan++;
-       }
-       if( rc!=SQLITE_OK ) break;
-       if( !headersParsed && nUsed>=HTTP_HEADER_MAX_BYTES ){
-+        httpSetLastError(pRemote, "remote HTTP response headers exceeded the size limit");
-         rc = SQLITE_TOOBIG;
+     switch( p->state ){
+       case HTTP_CHUNK_SIZE_HEX: {
+         int d = httpHexDigit(c);
+@@ -648761,6 +649147,7 @@ static int httpChunkedFeed(
+           p->state = HTTP_CHUNK_SIZE_LF;
+         }else if( c==';' ){
+           if( !p->hasHexDigit ) return SQLITE_PROTOCOL;
++          p->extensionState = HTTP_CHUNK_EXT_NAME_START;
+           p->state = HTTP_CHUNK_EXT;
+         }else if( c==' ' || c=='\t' ){
+           if( !p->hasHexDigit ) return SQLITE_PROTOCOL;
+@@ -648777,6 +649164,7 @@ static int httpChunkedFeed(
+         if( c==' ' || c=='\t' ){
+           /* continue skipping BWS before ';' */
+         }else if( c==';' ){
++          p->extensionState = HTTP_CHUNK_EXT_NAME_START;
+           p->state = HTTP_CHUNK_EXT;
+         }else{
+           return SQLITE_PROTOCOL;
+@@ -648785,12 +649173,17 @@ static int httpChunkedFeed(
          break;
        }
-     }
--  }
--
--  if( rc==SQLITE_OK && !headersParsed ) rc = SQLITE_PROTOCOL;
--  if( rc==SQLITE_OK && info.contentLength<0 ) *pCloseConnection = 1;
-+
-+    if( headersParsed && info.bChunked ){
-+      i64 nBodyAvailable;
-+      i64 nNewBody;
-+      int nDecodedNow = 0;
-+      int bDone = 0;
-+      if( nUsed<info.bodyStart ){
-+        rc = SQLITE_PROTOCOL;
-+        break;
-+      }
-+      nBodyAvailable = nUsed-info.bodyStart;
-+      if( nBodyAvailable<nBodyFed ){
-+        rc = SQLITE_PROTOCOL;
-+        break;
-+      }
-+      nNewBody = nBodyAvailable-nBodyFed;
-+      if( nNewBody>0 ){
-+        if( nNewBody>0x7fffffff ){
-+          rc = SQLITE_TOOBIG;
-+          break;
+       case HTTP_CHUNK_EXT: {
++        int rc;
+         p->lineBytes++;
+         if( p->lineBytes > HTTP_HEADER_MAX_BYTES ) return SQLITE_TOOBIG;
+         if( c=='\r' ){
++          if( !httpChunkExtensionComplete(p) ) return SQLITE_PROTOCOL;
+           p->state = HTTP_CHUNK_SIZE_LF;
+         }else if( c=='\n' ){
+           return SQLITE_PROTOCOL;
++        }else{
++          rc = httpChunkExtensionFeed(p, c);
++          if( rc!=SQLITE_OK ) return rc;
+         }
+         i++;
+         break;
+@@ -648814,8 +649207,13 @@ static int httpChunkedFeed(
+       case HTTP_CHUNK_DATA: {
+         i64 nAvail = (i64)(nIn - i);
+         i64 nTake = nAvail < p->chunkRemain ? nAvail : p->chunkRemain;
+-        int rc = httpChunkedAppend(ppOut, pnOut, pnAlloc, pIn + i, nTake);
++        int rc;
++        if( nTake > HTTP_RESP_MAX_BYTES - p->wireBody ){
++          return SQLITE_TOOBIG;
 +        }
-+        rc = httpChunkedDecoderFeed(
-+            &decoder, pBuf+info.bodyStart+nBodyFed, (int)nNewBody,
-+            0, 0, &nDecodedNow, &bDone);
-+        if( rc!=SQLITE_OK ) break;
-+        nBodyFed += nNewBody;
-+        if( bDone ) break;
-+      }
-+    }else if( headersParsed && nTarget>=0 && nUsed>nTarget ){
-+      rc = SQLITE_PROTOCOL;
-+      break;
-+    }
-+  }
-+
-+  if( rc==SQLITE_OK && !headersParsed ){
-+    httpSetLastError(pRemote, "remote returned an incomplete HTTP response");
-+    rc = SQLITE_PROTOCOL;
-+  }
-+  if( rc==SQLITE_OK && info.bChunked
-+   && decoder.state!=HTTP_CHUNK_DONE ){
-+    httpSetLastError(pRemote, "remote returned an incomplete HTTP response");
-+    rc = SQLITE_PROTOCOL;
-+  }
-+  if( rc==SQLITE_PROTOCOL && !pRemote->zLastError ){
-+    httpSetLastError(pRemote, "remote returned a malformed HTTP response");
-+  }
-+  if( rc==SQLITE_TOOBIG && !pRemote->zLastError ){
-+    httpSetLastError(pRemote, "remote HTTP response exceeded the size limit");
-+  }
-+  if( rc==SQLITE_OK && info.contentLength<0 && !info.bChunked ){
-+    *pCloseConnection = 1;
-+  }
-   if( rc==SQLITE_OK ){
-     u8 *pNew;
-     if( nUsed==nAlloc ){
-@@ -591742,7 +592604,17 @@
++        rc = httpChunkedAppend(ppOut, pnOut, pnAlloc, pIn + i, nTake);
+         if( rc!=SQLITE_OK ) return rc;
++        p->wireBody += nTake;
+         p->totalBody += nTake;
+         p->chunkRemain -= nTake;
+         i += (int)nTake;
+@@ -648841,11 +649239,23 @@ static int httpChunkedFeed(
+         p->trailerBytes++;
+         if( p->trailerBytes > HTTP_HEADER_MAX_BYTES ) return SQLITE_TOOBIG;
+         if( c=='\r' ){
++          if( p->trailerLineLen>0 && !p->trailerHasColon ){
++            return SQLITE_PROTOCOL;
++          }
+           p->state = HTTP_CHUNK_TRAILER_LF;
+         }else if( c=='\n' ){
+           return SQLITE_PROTOCOL;
+         }else{
+-          if( c==':' && p->trailerLineLen>0 ) p->trailerHasColon = 1;
++          if( !p->trailerHasColon ){
++            if( c==':' ){
++              if( p->trailerLineLen==0 ) return SQLITE_PROTOCOL;
++              p->trailerHasColon = 1;
++            }else if( !httpChunkTokenChar(c) ){
++              return SQLITE_PROTOCOL;
++            }
++          }else if( (c<0x20 && c!='\t') || c==0x7f ){
++            return SQLITE_PROTOCOL;
++          }
+           p->trailerLineLen++;
+         }
+         i++;
+@@ -649180,6 +649590,8 @@ struct HttpRemote {
+   u8 *pUploadBuf;
+   i64 nUploadBuf;
+   i64 nUploadBufAlloc;
++  sqlite3_int64 nPushBatchChunks;
++  sqlite3_int64 nPushBatchBytes;
  
-   rc = httpParseResponseHeaders(pRaw, nRaw, &info);
-   if( rc!=SQLITE_OK ) return rc;
--  nAvail = nRaw - info.bodyStart;
-+  if( info.bodyStart>nRaw ) return SQLITE_PROTOCOL;
-+  nAvail = nRaw-info.bodyStart;
-+  if( info.bChunked ){
-+    if( (i64)nAvail>HTTP_RESP_MAX_BYTES ) return SQLITE_TOOBIG;
-+    rc = httpDecodeChunkedBody(
-+        pRaw+info.bodyStart, nAvail, ppResp, pnResp);
-+    if( rc!=SQLITE_OK ) return rc;
-+    *pStatus = info.status;
-+    return SQLITE_OK;
-+  }
-+  if( (i64)nAvail>HTTP_RESP_MAX_BYTES ) return SQLITE_TOOBIG;
-   nCopy = info.contentLength>=0 ? info.contentLength : nAvail;
-   if( info.contentLength>=0 && info.contentLength!=nAvail ){
-     return SQLITE_PROTOCOL;
-@@ -591983,27 +592855,33 @@
+   u8 *pPendingRefs;
+   int nPendingRefs;
+@@ -649194,6 +649606,8 @@ static int httpPrepareAuth(HttpRemote*, const char*, const char*);
+ 
+ #define HTTP_UPLOAD_BATCH_MAX ((i64)16 * 1024 * 1024)
+ #define HTTP_TIMEOUT_MS 30000
++#define HTTP_CONNECT_TIMEOUT_MS 30000
++#define HTTP_MAX_IDLE_TIMEOUT_MS (5 * 60 * 1000)
+ 
+ static void httpClearLastError(HttpRemote *p){
+   sqlite3_free(p->zLastError);
+@@ -649207,6 +649621,15 @@ static void httpSetLastError(HttpRemote *p, const char *zMsg){
+   }
+ }
+ 
++/* Keep transport diagnostics limited to fixed phases and configured limits.
++** Do not include a URL, request header, response body, or credential. */
++static void httpSetTransportError(HttpRemote *p, const char *zPhase){
++  httpClearLastError(p);
++  p->zLastError = sqlite3_mprintf(
++      "%s failed (socket error; configured idle timeout %d ms)",
++      zPhase, p->timeoutMs);
++}
++
+ static char *httpJsonStringField(const char *zJson, const char *zKey){
+   const char *p = doltliteJsonObjectValue(zJson, zKey);
+   const char *end;
+@@ -649607,15 +650030,18 @@ static void httpDisconnect(HttpRemote *p){
  }
  
  static int httpTimeout(HttpRemote *p, const char *phase){
@@ -1172,12 +810,16 @@ patch applies to staged DoltLite sources only.
  }
  
  static int httpConnectionLost(HttpRemote *p, int *pTransportError, const char *phase){
-   int remaining = p->pConn ? httpConnTimeoutRemaining(p->pConn) : 0;
+   int remaining = p->pConn ? doltliteConnTimeoutRemaining(p->pConn) : 0;
 +  int hadError = p->zLastError!=0;
 +  if( remaining==0 && p->timeoutMs==0 ) remaining = HTTP_CONNECT_TIMEOUT_MS;
    *pTransportError = remaining>0;
    p->retryDeadlineMs = doltliteMonotonicMs() + remaining;
    httpDisconnect(p);
+@@ -649623,15 +650049,18 @@ static int httpConnectionLost(HttpRemote *p, int *pTransportError, const char *p
+     *pTransportError = 0;
+     return SQLITE_INTERRUPT;
+   }
 -  if( !remaining ) return httpTimeout(p, phase);
 -  httpSetLastError(p, "connection to remote lost");
 -  return SQLITE_ERROR;
@@ -1198,75 +840,65 @@ patch applies to staged DoltLite sources only.
  }
  
  static int httpRequestMayRetry(const char *zMethod, const char *zPath){
-@@ -592044,10 +592922,11 @@
-   }
- 
-   if( !p->pConn ){
+@@ -649689,13 +650118,14 @@ static int httpRequestOnce(
+   if( p->pConn ){
+     reusedConn = 1;
+   }else{
 +    int connectTimeoutMs = retryDeadlineMs ? timeoutMs : HTTP_CONNECT_TIMEOUT_MS;
      connectStart = doltliteMonotonicMs();
--    p->pConn = httpConnOpen(p->zHost, p->port, p->useTls, timeoutMs);
-+    p->pConn = httpConnOpen(p->zHost, p->port, p->useTls, connectTimeoutMs);
+     p->pConn = doltliteConnOpenTimeout(
+-        p->zHost, p->port, p->useTls, timeoutMs,
++        p->zHost, p->port, p->useTls, connectTimeoutMs,
+         p->base.db ? httpRequestInterrupted : 0, p);
      if( !p->pConn ){
+       if( httpRequestInterrupted(p) ) return SQLITE_INTERRUPT;
 -      httpSetLastError(p, doltliteMonotonicMs()-connectStart>=timeoutMs
 +      httpSetLastError(p, doltliteMonotonicMs()-connectStart>=connectTimeoutMs
            ? "connection to remote timed out" : "could not connect to remote");
        return SQLITE_ERROR;
      }
-@@ -592057,7 +592936,9 @@
+@@ -649706,7 +650136,9 @@ static int httpRequestOnce(
      httpDisconnect(p);
      return httpTimeout(p, "request");
    }
--  if( httpConnSetTimeout(p->pConn, retryDeadlineMs ? 0 : p->timeoutMs, timeoutMs)!=0 ){
-+  if( httpConnSetTimeout(
+-  if( doltliteConnSetIdleTimeout(p->pConn, retryDeadlineMs ? 0 : p->timeoutMs, timeoutMs)!=0 ){
++  if( doltliteConnSetIdleTimeout(
 +          p->pConn, retryDeadlineMs ? 0 : p->timeoutMs,
 +          retryDeadlineMs ? timeoutMs : (p->timeoutMs>0 ? timeoutMs : 0))!=0 ){
      return httpConnectionLost(p, pTransportError, "request");
    }
  
-@@ -592124,11 +593005,12 @@
-       return httpConnectionLost(p, pTransportError, "response");
-     }
-   }
--  rc = readHttpResponse(p->pConn, &pRaw, &nRaw, &closeConnection,
-+  rc = readHttpResponse(p, p->pConn, &pRaw, &nRaw, &closeConnection,
-                         pTransportError);
+@@ -649753,7 +650185,18 @@ static int httpRequestOnce(
+   if( pReceivedBytes ) *pReceivedBytes = receivedBytes;
    if( rc != SQLITE_OK ){
      if( *pTransportError && (rc==SQLITE_IOERR || rc==SQLITE_PROTOCOL) ){
 -      return httpConnectionLost(p, pTransportError, "response");
-+      int lostRc = httpConnectionLost(p, pTransportError, "reading remote HTTP response");
++      int lostRc;
++      if( !p->zLastError ){
++        httpSetTransportError(p, "reading remote HTTP response");
++      }
++      lostRc = httpConnectionLost(p, pTransportError,
++                                  "reading remote HTTP response");
 +      return rc==SQLITE_PROTOCOL ? rc : lostRc;
++    }
++    if( !p->zLastError && rc==SQLITE_PROTOCOL ){
++      httpSetLastError(p, "remote returned a malformed HTTP response");
++    }else if( !p->zLastError && rc==SQLITE_TOOBIG ){
++      httpSetLastError(p, "remote HTTP response exceeded the size limit");
      }
      httpDisconnect(p);
      return rc;
-@@ -592136,7 +593018,14 @@
-   if( closeConnection ) httpDisconnect(p);
-   rc = httpParseResponse(pRaw, nRaw, pStatus, ppResp, pnResp);
-   sqlite3_free(pRaw);
--  if( rc!=SQLITE_OK ) httpDisconnect(p);
-+  if( rc!=SQLITE_OK ){
-+    if( rc==SQLITE_PROTOCOL && !p->zLastError ){
-+      httpSetLastError(p, "remote returned a malformed HTTP response");
-+    }else if( rc==SQLITE_TOOBIG && !p->zLastError ){
-+      httpSetLastError(p, "remote HTTP response exceeded the size limit");
-+    }
-+    httpDisconnect(p);
-+  }
-   return rc;
- }
- 
-@@ -592226,7 +593115,19 @@
-   }
-   sqlite3_free(zPath);
-   sqlite3_free(pResp);
+@@ -649873,7 +650316,17 @@ static int httpFlushUploadBatch(HttpRemote *p){
+   if( p->nUploadBuf==0 ) return SQLITE_OK;
+   rc = httpRequestChecked(p, "POST", "/chunks", p->pUploadBuf, p->nUploadBuf,
+                           HTTP_REQ_RETRY_BUSY | HTTP_REQ_ALLOW_204, 0, 0);
 -  if( rc==SQLITE_OK ) p->nUploadBuf = 0;
 +  if( rc==SQLITE_OK ){
 +    if( p->base.xPushProgress && p->nPushBatchChunks>0 ){
 +      doltlitePushProgressReportAcknowledged(
-+          &p->base,p->nPushBatchChunks,p->nPushBatchBytes
++          &p->base, p->nPushBatchChunks, p->nPushBatchBytes
 +      );
-+      if( doltlitePushProgressInterrupted(&p->base) ){
-+        rc = SQLITE_INTERRUPT;
-+      }
++      if( doltliteProgressInterrupted(&p->base) ) rc = SQLITE_INTERRUPT;
 +    }
 +    p->nPushBatchChunks = 0;
 +    p->nPushBatchBytes = 0;
@@ -1275,25 +907,30 @@ patch applies to staged DoltLite sources only.
    return rc;
  }
  
-@@ -592353,7 +593254,16 @@
+@@ -649943,6 +650396,11 @@ static int httpPutChunk(DoltliteRemote *pRemote, const ProllyHash *pHash,
+     if( rc!=SQLITE_OK ) return rc;
+   }
+   nSaved = p->nUploadBuf;
++  if( p->base.xPushProgress
++   && (p->nPushBatchChunks==0x7fffffffffffffffLL
++       || p->nPushBatchBytes>0x7fffffffffffffffLL-nData) ){
++    return SQLITE_TOOBIG;
++  }
+ 
+   rc = uploadBufAppend(p, pHash->data, PROLLY_HASH_SIZE);
    if( rc != SQLITE_OK ) goto put_error;
+@@ -649956,6 +650414,10 @@ static int httpPutChunk(DoltliteRemote *pRemote, const ProllyHash *pHash,
  
    rc = uploadBufAppend(p, pData, nData);
--  if( rc != SQLITE_OK ) goto put_error;
-+  if( rc!=SQLITE_OK ) goto put_error;
+   if( rc != SQLITE_OK ) goto put_error;
 +  if( p->base.xPushProgress ){
-+    if( p->nPushBatchChunks==0x7fffffffffffffffLL
-+     || p->nPushBatchBytes>0x7fffffffffffffffLL-nData ){
-+      p->nUploadBuf = nSaved;
-+      return SQLITE_TOOBIG;
-+    }
 +    p->nPushBatchChunks++;
 +    p->nPushBatchBytes += nData;
 +  }
    return SQLITE_OK;
  
  put_error:
-@@ -592415,21 +593325,34 @@
+@@ -649965,31 +650427,108 @@ put_error:
  
  /* POST hashes to /get-chunks; reply is per-hash [u32be len][bytes],
  ** 0xFFFFFFFF if absent. */
@@ -1308,12 +945,12 @@ patch applies to staged DoltLite sources only.
 +  int *anData,
 +  int *pbTooBig
 +){
-   char *zPath;
++  char *zPath;
    u8 *pReq = 0;
    u8 *pResp = 0;
    int nResp = 0;
-   int status = 0;
 +  int nReq;
++  int status = 0;
    int rc;
    int i;
  
@@ -1322,9 +959,10 @@ patch applies to staged DoltLite sources only.
    if( nHash <= 0 ) return SQLITE_OK;
  
 -  pReq = sqlite3_malloc(nHash * PROLLY_HASH_SIZE);
-+  /* Keep one request body within the public server's fixed request limit. */
++  /* Keep each request within the shared HTTP body bound. */
 +  if( (i64)nHash > HTTP_RESP_MAX_BYTES / PROLLY_HASH_SIZE ){
 +    *pbTooBig = 1;
++    httpSetLastError(p, "remote get-chunks request exceeded the size limit");
 +    return SQLITE_TOOBIG;
 +  }
 +  nReq = nHash * PROLLY_HASH_SIZE;
@@ -1332,36 +970,40 @@ patch applies to staged DoltLite sources only.
    if( !pReq ) return SQLITE_NOMEM;
    for(i=0; i<nHash; i++){
      memcpy(pReq + (i * PROLLY_HASH_SIZE), aHash[i].data, PROLLY_HASH_SIZE);
-@@ -592438,19 +593361,72 @@
-   zPath = buildPath(p, "/get-chunks");
-   if( !zPath ){ sqlite3_free(pReq); return SQLITE_NOMEM; }
+   }
  
--  rc = httpRequest(p, "POST", zPath, pReq, nHash * PROLLY_HASH_SIZE,
+-  rc = httpRequestChecked(p, "POST", "/get-chunks",
+-                          pReq, nHash * PROLLY_HASH_SIZE, 0, &pResp, &nResp);
++  zPath = buildPath(p, "/get-chunks");
++  if( !zPath ){
++    sqlite3_free(pReq);
++    return SQLITE_NOMEM;
++  }
 +  rc = httpRequest(p, "POST", zPath, pReq, nReq,
-                    &status, &pResp, &nResp);
-   sqlite3_free(zPath);
++                   &status, &pResp, &nResp);
++  sqlite3_free(zPath);
    sqlite3_free(pReq);
--  if( rc != SQLITE_OK ){ sqlite3_free(pResp); return rc; }
-+  if( rc != SQLITE_OK ){
+-  if( rc != SQLITE_OK ) return rc;
++  if( rc!=SQLITE_OK ){
 +    if( rc==SQLITE_TOOBIG ) *pbTooBig = 1;
 +    sqlite3_free(pResp);
 +    return rc;
 +  }
-   if( status != 200 ){
++  if( status!=200 ){
 +    *pbTooBig = status==413;
-     rc = httpMapError(p, status, pResp, nResp);
-     sqlite3_free(pResp);
-     return rc;
-   }
-   rc = httpParseChunkBatch(pResp, nResp, nHash, apData, anData);
++    rc = httpMapError(p, status, pResp, nResp);
++    sqlite3_free(pResp);
++    return rc;
++  }
++
+   rc = doltliteHttpParseChunkBatch(pResp, nResp, nHash, apData, anData);
    sqlite3_free(pResp);
 -  return rc;   /* caller frees apData[i] set before an error */
 +  return rc;
 +}
 +
-+/* Oversized aggregate replies are retried as smaller hash ranges. Every
-+** request remains bounded, and data is written into the caller's original
-+** result slots so the reply order remains unchanged. */
++/* Retry oversized aggregate replies with smaller contiguous hash ranges.
++** Writing into the original slots preserves caller order. */
 +static int httpGetChunksRange(
 +  HttpRemote *p,
 +  const ProllyHash *aHash,
@@ -1370,9 +1012,7 @@ patch applies to staged DoltLite sources only.
 +  int *anData
 +){
 +  int bTooBig = 0;
-+  int rc;
-+
-+  rc = httpGetChunksRequest(p, aHash, nHash, apData, anData, &bTooBig);
++  int rc = httpGetChunksRequest(p, aHash, nHash, apData, anData, &bTooBig);
 +  if( rc!=SQLITE_TOOBIG || !bTooBig || nHash<=1 ) return rc;
 +
 +  {
@@ -1393,11 +1033,10 @@ patch applies to staged DoltLite sources only.
 +  int i;
 +
 +  for(i=0; i<nHash; i++){ apData[i] = 0; anData[i] = 0; }
-+  if( nHash <= 0 ) return SQLITE_OK;
++  if( nHash<=0 ) return SQLITE_OK;
 +
 +  rc = httpGetChunksRange(p, aHash, nHash, apData, anData);
 +  if( rc!=SQLITE_OK ){
-+    /* Free successful sub-batch outputs before returning an error. */
 +    for(i=0; i<nHash; i++){
 +      sqlite3_free(apData[i]);
 +      apData[i] = 0;
@@ -1408,21 +1047,20 @@ patch applies to staged DoltLite sources only.
  }
  
  static int httpGetRefs(DoltliteRemote *pRemote, u8 **ppData, int *pnData){
-@@ -592736,6 +593712,35 @@
- #endif
+@@ -650234,27 +650773,116 @@ int doltliteHttpRemotePrepareAuthForTest(
+   return SQLITE_OK;
  }
  
-+/* Accept only dotted-decimal IPv4 literals in 127/8 for an unbounded
-+** idle timeout.  Do not resolve names here: this is a loopback trust check. */
-+static int httpIsNumericLoopbackHost(const char *zHost, int nHost){
-+  int i;
++/* Accept only dotted-decimal IPv4 literals in 127/8 for an unbounded idle
++** timeout. This check deliberately does not resolve names. */
++static int httpIsNumericLoopbackHost(const char *zHost, size_t nHost){
++  size_t i;
 +  int nPart = 0;
 +  int value = 0;
 +  int digits = 0;
-+  int c;
 +
 +  for(i=0; i<=nHost; i++){
-+    c = i==nHost ? 0 : (unsigned char)zHost[i];
++    int c = i==nHost ? 0 : (unsigned char)zHost[i];
 +    if( c>='0' && c<='9' ){
 +      digits++;
 +      if( digits>3 ) return 0;
@@ -1441,94 +1079,109 @@ patch applies to staged DoltLite sources only.
 +  return nPart==4;
 +}
 +
++/* Strip the one supported request-local option before the upstream URL
++** parser validates and splits authority and path. */
++static int httpExtractIdleTimeout(
++  const char *zUrl,
++  char **pzCleanUrl,
++  int *pbHasTimeout,
++  uint64_t *pTimeoutMs
++){
++  static const char zOption[] = "?http_idle_timeout_ms=";
++  const char *zQuery = strchr(zUrl, '?');
++  const char *zValue;
++  size_t nUrl;
++  size_t nClean;
++  char *zClean;
++
++  *pzCleanUrl = 0;
++  *pbHasTimeout = 0;
++  if( !zQuery ) return 1;
++  if( strncmp(zQuery, zOption, sizeof(zOption)-1)!=0 ) return 0;
++
++  zValue = zQuery + sizeof(zOption)-1;
++  nUrl = strlen(zUrl);
++  if( doltliteParseDecimal(zValue, zUrl+nUrl, HTTP_MAX_IDLE_TIMEOUT_MS,
++                           pTimeoutMs)!=DOLTLITE_DECIMAL_OK ){
++    return 0;
++  }
++
++  nClean = (size_t)(zQuery-zUrl);
++  if( nClean>0x7ffffffe ) return 0;
++  zClean = sqlite3_malloc64((sqlite3_uint64)nClean+1);
++  if( !zClean ) return 0;
++  memcpy(zClean, zUrl, nClean);
++  zClean[nClean] = '\0';
++  *pzCleanUrl = zClean;
++  *pbHasTimeout = 1;
++  return 1;
++}
++
  DoltliteRemote *doltliteHttpRemoteOpen(const char *zUrl){
    HttpRemote *p;
-   const char *zAfterScheme;
-@@ -592747,10 +593752,21 @@
-   int useTls;
-   int nUserPath;
-   int nBasePath;
-+  const char *zQueryStart;
+   DoltliteHttpUrl parsed;
    const char *zTimeout;
--  uint64_t timeoutMs;
-+  uint64_t timeoutMs = HTTP_TIMEOUT_MS;
++  const char *zParseUrl;
++  char *zCleanUrl = 0;
+   uint64_t timeoutMs;
++  uint64_t urlTimeoutMs = 0;
++  int hasUrlTimeout = 0;
+   size_t i;
  
-   if( !zUrl ) return 0;
-+
-+  zTimeout = getenv("DOLTLITE_HTTP_TIMEOUT_MS");
-+  if( zTimeout && zTimeout[0] ){
-+    if( doltliteParseDecimal(
-+          zTimeout, zTimeout+strlen(zTimeout), 0x7fffffff, &timeoutMs)
-+          !=DOLTLITE_DECIMAL_OK
-+     || timeoutMs==0 ){
-+      timeoutMs = HTTP_TIMEOUT_MS;
-+    }
+-  if( !doltliteParseHttpUrl(zUrl, &parsed) ) return 0;
++  if( !zUrl ) return 0;
++  if( !httpExtractIdleTimeout(zUrl, &zCleanUrl, &hasUrlTimeout,
++                              &urlTimeoutMs) ){
++    return 0;
 +  }
++  zParseUrl = zCleanUrl ? zCleanUrl : zUrl;
++  if( !doltliteParseHttpUrl(zParseUrl, &parsed) ){
++    sqlite3_free(zCleanUrl);
++    return 0;
++  }
+   if( parsed.nPath==0
+    || parsed.nHost > (size_t)0x7fffffff - 1
+    || parsed.nPath > (size_t)0x7fffffff - 1 ){
++    sqlite3_free(zCleanUrl);
++    return 0;
++  }
++  if( hasUrlTimeout && urlTimeoutMs==0
++   && (parsed.useTls || !httpIsNumericLoopbackHost(parsed.zHost, parsed.nHost)) ){
++    sqlite3_free(zCleanUrl);
+     return 0;
+   }
  
-   if( strncmp(zUrl, "https://", 8) == 0 ){
- #ifndef DOLTLITE_HAVE_AUTH
-@@ -592773,13 +593789,13 @@
-   zPathStart = 0;
-   {
-     const char *c = zHostStart;
--    while( *c && *c != ':' && *c != '/' ) c++;
-+    while( *c && *c != ':' && *c != '/' && *c != '?' ) c++;
-     nHost = (int)(c - zHostStart);
-     if( *c == ':' ){
-       uint64_t value;
-       zPortStart = c + 1;
-       c = zPortStart;
--      while( *c && *c != '/' ) c++;
-+      while( *c && *c != '/' && *c != '?' ) c++;
-       if( doltliteParseDecimal(zPortStart, c, 65535, &value)
-           !=DOLTLITE_DECIMAL_OK
-        || value==0 ){
-@@ -592795,8 +593811,26 @@
-   if( nHost <= 0 ) return 0;
+   p = sqlite3_malloc(sizeof(HttpRemote));
+-  if( !p ) return 0;
++  if( !p ){
++    sqlite3_free(zCleanUrl);
++    return 0;
++  }
+   memset(p, 0, sizeof(HttpRemote));
  
-   nUserPath = 0;
-+  /* The URL value is an idle timeout; zero is limited to a clear numeric
-+  ** 127/8 loopback so only a local session server can wait without a deadline. */
-   if( zPathStart ){
--    nUserPath = (int)strlen(zPathStart);
-+    zQueryStart = strchr(zPathStart, '?');
-+    if( zQueryStart ){
-+      static const char zIdleTimeoutQuery[] = "?http_idle_timeout_ms=";
-+      const char *zValue = zQueryStart + sizeof(zIdleTimeoutQuery) - 1;
-+      if( strncmp(zQueryStart, zIdleTimeoutQuery,
-+                  sizeof(zIdleTimeoutQuery) - 1)!=0
-+       || doltliteParseDecimal(
-+            zValue, zUrl + strlen(zUrl), HTTP_MAX_IDLE_TIMEOUT_MS,
-+            &timeoutMs)!=DOLTLITE_DECIMAL_OK
-+       || (timeoutMs==0
-+           && (useTls || !httpIsNumericLoopbackHost(zHostStart, nHost))) ){
-+        return 0;
-+      }
-+    }
-+    nUserPath = zQueryStart
-+              ? (int)(zQueryStart - zPathStart)
-+              : (int)strlen(zPathStart);
- 
-     while( nUserPath > 0 && zPathStart[nUserPath-1] == '/' ){
-       nUserPath--;
-@@ -592816,16 +593850,6 @@
-   p->zHost[nHost] = 0;
- 
-   p->port = port;
--  timeoutMs = HTTP_TIMEOUT_MS;
--  zTimeout = getenv("DOLTLITE_HTTP_TIMEOUT_MS");
--  if( zTimeout && zTimeout[0] ){
--    if( doltliteParseDecimal(
--          zTimeout, zTimeout+strlen(zTimeout), 0x7fffffff, &timeoutMs)
--          !=DOLTLITE_DECIMAL_OK
--     || timeoutMs==0 ){
--      timeoutMs = HTTP_TIMEOUT_MS;
--    }
--  }
+   p->zHost = sqlite3_malloc((int)parsed.nHost + 1);
+   if( !p->zHost ){
+     sqlite3_free(p);
++    sqlite3_free(zCleanUrl);
+     return 0;
+   }
+   for(i=0; i<parsed.nHost; i++){
+@@ -650273,12 +650901,14 @@ DoltliteRemote *doltliteHttpRemoteOpen(const char *zUrl){
+       timeoutMs = HTTP_TIMEOUT_MS;
+     }
+   }
++  if( hasUrlTimeout ) timeoutMs = urlTimeoutMs;
    p->timeoutMs = (int)timeoutMs;
  
-   nBasePath = nUserPath;
-@@ -592859,6 +593883,7 @@
+   p->zBasePath = sqlite3_malloc((int)parsed.nPath + 1);
+   if( !p->zBasePath ){
+     sqlite3_free(p->zHost);
+     sqlite3_free(p);
++    sqlite3_free(zCleanUrl);
+     return 0;
+   }
+   memcpy(p->zBasePath, parsed.zPath, parsed.nPath);
+@@ -650299,6 +650929,7 @@ DoltliteRemote *doltliteHttpRemoteOpen(const char *zUrl){
    p->base.xErrMsg = httpErrMsg;
    p->base.bResumePartialPuts = 1;
    p->base.bCacheForChunkSource = 1;
@@ -1536,188 +1189,23 @@ patch applies to staged DoltLite sources only.
  
    return &p->base;
  }
+diff --git a/doltlite_remotesrv.c b/doltlite_remotesrv.c
+index 60cfa04..fbcf344 100644
 --- a/doltlite_remotesrv.c
 +++ b/doltlite_remotesrv.c
-@@ -106,6 +106,9 @@
-   int nQueue;
-   int activeFd[SERVER_WORKERS];
-   int timeoutMs;
-+  int bSessionLoopbackTransfer;
-+  int maxRequestBytes;
-+  int maxChunkBytes;
-   PendingConn *aPending;
-   i64 nBodyAlloc;
-   sqlite3_vfs *pVfs;
-@@ -336,14 +339,18 @@
-   return rc;
- }
+@@ -25,7 +25,7 @@ int doltliteServerPort(DoltliteServer *s){ (void)s; return 0; }
+ #define SERVER_INDEX_CACHE_BYTES ((i64)16*1024*1024)
+ #define SERVER_HOOK_TIMEOUT_MS 10000
  
--/* Unauthenticated protocol caps. Response matches HTTP_RESP_MAX_BYTES so
--** batch get-chunks cannot materialize an unbounded reply. */
--#define MAX_CHUNK_BYTES    ((i64)1024 * 1024 * 1024)
--#define MAX_REQUEST_BYTES  MAX_CHUNK_BYTES
-+/* Public protocol caps. Response matches HTTP_RESP_MAX_BYTES so batch
-+** get-chunks cannot materialize an unbounded reply. */
-+#define MAX_CHUNK_BYTES    (64 * 1024 * 1024)
-+#define MAX_REQUEST_BYTES  (128 * 1024 * 1024)
-+/* Session-owned loopback transfers may exceed the public request and chunk
-+** caps, but remain bounded by the native int body length. */
-+#define MAX_REQUEST_BYTES_MAX 0x7fffffff
-+#define MAX_CHUNK_BYTES_MAX (MAX_REQUEST_BYTES_MAX - (PROLLY_HASH_SIZE + 4))
- #define MAX_RESPONSE_BYTES MAX_REQUEST_BYTES
- 
- #define SERVER_BODY_MIN_RATE     (64 * 1024)
 -#define SERVER_BODY_BUFFER_MAX   (MAX_REQUEST_BYTES * SERVER_WORKERS)
 +#define SERVER_BODY_BUFFER_MAX   ((i64)MAX_REQUEST_BYTES_MAX)
+ #define SERVER_RESP_BUFFER_MAX   MAX_RESPONSE_BYTES
  
- static i64 monotonicMs(void){
-   struct timespec ts;
-@@ -351,18 +358,18 @@
-   return (i64)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
- }
- 
--/* Grow *pp to need bytes, capped at MAX_RESPONSE_BYTES (realloc64). */
--static int remoteSrvGrowBuf(u8 **pp, i64 *pnAlloc, i64 need){
-+/* Grow *pp to need bytes, capped by the caller's protocol limit. */
-+static int remoteSrvGrowBuf(u8 **pp, i64 *pnAlloc, i64 need, i64 maxBytes){
-   i64 nNew;
-   u8 *pTmp;
- 
--  if( need<0 || need>MAX_RESPONSE_BYTES ) return SQLITE_TOOBIG;
-+  if( need<0 || need>maxBytes ) return SQLITE_TOOBIG;
-   if( need<=*pnAlloc ) return SQLITE_OK;
- 
-   nNew = *pnAlloc>0 ? *pnAlloc : (i64)4096;
-   while( nNew<need ){
--    if( nNew > MAX_RESPONSE_BYTES/2 ){
--      nNew = MAX_RESPONSE_BYTES;
-+    if( nNew > maxBytes/2 ){
-+      nNew = maxBytes;
-       break;
-     }
-     nNew *= 2;
-@@ -389,6 +396,7 @@
- static int parseContentLength(
-   const char *zValue,
-   const char *zEnd,
-+  int maxRequestBytes,
-   int *pnValue
- ){
-   const char *p = zValue;
-@@ -397,7 +405,7 @@
- 
-   while( p<zEnd && (*p==' ' || *p=='\t') ) p++;
-   while( zEnd>p && (zEnd[-1]==' ' || zEnd[-1]=='\t') ) zEnd--;
--  rc = doltliteParseDecimal(p, zEnd, MAX_REQUEST_BYTES, &nValue);
-+  rc = doltliteParseDecimal(p, zEnd, (uint64_t)maxRequestBytes, &nValue);
-   if( rc==DOLTLITE_DECIMAL_RANGE ) return -2;
-   if( rc!=DOLTLITE_DECIMAL_OK ) return -1;
-   *pnValue = (int)nValue;
-@@ -410,6 +418,7 @@
- ** before Content-Length is allocated. */
- static int parseRequestHeaders(
-   const char *zPrefix, int nPrefix, int nHeader,
-+  int maxRequestBytes,
-   char *zMethod, int nMethodMax,
-   char *zPath, int nPathMax,
-   char *zAuth, int nAuthMax,
-@@ -479,7 +488,7 @@
-         if( contentRc==0 ) contentRc = -1;
-       }else{
-         seenContentLength = 1;
--        rc = parseContentLength(pValue, pValueEnd, &contentLength);
-+        rc = parseContentLength(pValue, pValueEnd, maxRequestBytes, &contentLength);
-         if( rc!=0 ) contentRc = rc;
-       }
-     }else if( headerNameEquals(p, nName, "Transfer-Encoding") ){
-@@ -516,6 +525,7 @@
-   int rc;
- 
-   rc = parseRequestHeaders(zPrefix, nPrefix, nHeader,
-+                           pSrv->maxRequestBytes,
-                            zMethod, sizeof(zMethod), zPath, sizeof(zPath),
-                            zAuth, sizeof(zAuth), pContentLength, &contentRc);
-   if( rc!=0 ) return 400;
-@@ -673,7 +683,7 @@
-         bTooLarge = 1;
-         goto get_chunks_done;
-       }
--      rc = remoteSrvGrowBuf(&pOut, &nAlloc, nOut+add);
-+      rc = remoteSrvGrowBuf(&pOut, &nAlloc, nOut+add, MAX_RESPONSE_BYTES);
-       if( rc!=SQLITE_OK ){
-         bTooLarge = rc==SQLITE_TOOBIG;
-         goto get_chunks_done;
-@@ -734,10 +744,11 @@
-   sqlite3_free(pData);
- }
- 
--static int remoteSrvStoreChunkBatch(
-+static int remoteSrvStoreChunkBatchWithLimit(
-   ChunkStore *pStore,
-   const u8 *pBody,
--  int nBody
-+  int nBody,
-+  int maxChunkBytes
- ){
-   int offset = 0;
-   int rc;
-@@ -760,8 +771,11 @@
-         | ((u32)pBody[offset+3] << 24);
-     offset += 4;
- 
--    if( (i64)len > MAX_CHUNK_BYTES
--     || len > (u32)(nBody - offset) ){
-+    if( len > (u32)maxChunkBytes ){
-+      rc = SQLITE_TOOBIG;
-+      goto store_error;
-+    }
-+    if( len > (u32)(nBody - offset) ){
-       rc = SQLITE_PROTOCOL;
-       goto store_error;
-     }
-@@ -783,9 +797,18 @@
-   return rc;
- }
- 
--static void handlePostChunks(ChunkStore *pStore, DoltliteConn *fd,
--                             const u8 *pBody, int nBody){
--  int rc = remoteSrvStoreChunkBatch(pStore, pBody, nBody);
-+static int remoteSrvStoreChunkBatch(ChunkStore *pStore,
-+                                    const u8 *pBody, int nBody){
-+  return remoteSrvStoreChunkBatchWithLimit(
-+      pStore, pBody, nBody, MAX_CHUNK_BYTES
-+  );
-+}
-+
-+static void handlePostChunks(DoltliteServer *pSrv, ChunkStore *pStore,
-+                             DoltliteConn *fd, const u8 *pBody, int nBody){
-+  int rc = remoteSrvStoreChunkBatchWithLimit(
-+      pStore, pBody, nBody, pSrv->maxChunkBytes
-+  );
-   if( rc==SQLITE_PROTOCOL ){
-     sendBadRequest(fd);
-     return;
-@@ -1280,6 +1303,7 @@
-     return;
-   }
-   rc = parseRequestHeaders(zPrefix, nPrefix, nHeader,
-+                           pSrv->maxRequestBytes,
-                            zMethod, sizeof(zMethod),
-                            zPath, sizeof(zPath),
-                            0, 0,
-@@ -1347,7 +1371,7 @@
-     }else if( strcmp(zEndpoint, "get-chunks")==0 ){
-       handleGetChunks(pStore, fd, pBody, nBody);
-     }else if( strcmp(zEndpoint, "chunks")==0 ){
--      handlePostChunks(pStore, fd, pBody, nBody);
-+      handlePostChunks(pSrv, pStore, fd, pBody, nBody);
-     }else if( strcmp(zEndpoint, "commit")==0 ){
-       handleCommit(pStore, fd);
-     }else{
-@@ -1500,6 +1524,12 @@
- 
+ REMOTESRV_TLS DoltliteServer *remotesrvCurrent;
+@@ -448,6 +448,12 @@ static int serverInit(DoltliteServer *pSrv, const DoltliteServeOpts *o){
    memset(pSrv, 0, sizeof(*pSrv));
    pSrv->listenFd = -1;
+   if( !o || !o->zDir || !o->zDir[0] ) return SQLITE_ERROR;
 +  if( o->bSessionLoopbackTransfer!=0 && o->bSessionLoopbackTransfer!=1 ){
 +    return SQLITE_MISUSE;
 +  }
@@ -1726,11 +1214,11 @@ patch applies to staged DoltLite sources only.
 +  pSrv->maxChunkBytes = MAX_CHUNK_BYTES;
    pSrv->pVfs = sqlite3_vfs_find(o->zVfsName);
    if( !pSrv->pVfs ) return SQLITE_ERROR;
-   pSrv->timeoutMs = o->timeoutMs>0 ? o->timeoutMs
-@@ -1526,6 +1556,14 @@
-     serverCleanup(pSrv);
-     return SQLITE_ERROR;
+   if( o->port < 0 || o->port > 65535 ) return SQLITE_ERROR;
+@@ -493,6 +499,15 @@ static int serverInit(DoltliteServer *pSrv, const DoltliteServeOpts *o){
    }
+   if( inet_pton(AF_INET, zBindAddr, &bindIn)!=1 ) goto fail;
+ 
 +  if( pSrv->bSessionLoopbackTransfer ){
 +    if( (ntohl(bindIn.s_addr) & 0xff000000U)!=0x7f000000U ){
 +      serverCleanup(pSrv);
@@ -1739,25 +1227,33 @@ patch applies to staged DoltLite sources only.
 +    pSrv->maxRequestBytes = MAX_REQUEST_BYTES_MAX;
 +    pSrv->maxChunkBytes = MAX_CHUNK_BYTES_MAX;
 +  }
++
+   pSrv->zDir = sqlite3_mprintf("%s", o->zDir);
+   if( !pSrv->zDir ){ rc = SQLITE_NOMEM; goto fail; }
  
-   pSrv->zDir = dupStr(o->zDir);
-   if( !pSrv->zDir ){
-@@ -1617,6 +1655,10 @@
+@@ -571,6 +586,7 @@ static i64 pendingBudget(const DoltliteServer *pSrv, const PendingConn *p){
    i64 budget;
    if( p->bHandshake ) return pSrv->timeoutMs;
    if( p->nHeader ){
-+    /* Session-owned loopback uploads may make arbitrarily slow progress, as
-+    ** the blocking request path did. startMs is refreshed after each body
-+    ** read, so the configured timeout still bounds an idle sender. */
 +    if( pSrv->bSessionLoopbackTransfer ) return pSrv->timeoutMs;
      budget = serverHeaderBudget(pSrv) + (i64)p->nBody * 1000 / SERVER_BODY_MIN_RATE;
      return budget<pSrv->timeoutMs ? budget : pSrv->timeoutMs;
    }
-@@ -1649,9 +1691,16 @@
-   i64 nAlloc = p->nBodyAlloc;
+@@ -599,13 +615,24 @@ static void pendingClose(DoltliteServer *pSrv, PendingConn *p){
+ 
+ static int pendingAppendBody(DoltliteServer *pSrv, PendingConn *p,
+                              const u8 *aData, int nData){
+-  i64 need = (i64)p->nBody + nData;
+-  i64 nAlloc = p->nBodyAlloc;
++  i64 need;
++  i64 nAlloc;
    int rc;
  
-+  if( nData<0 || need>pSrv->maxRequestBytes ) return SQLITE_TOOBIG;
++  if( nData<0 ) return SQLITE_TOOBIG;
++  need = (i64)p->nBody + nData;
++  nAlloc = p->nBodyAlloc;
++
++  if( need>pSrv->maxRequestBytes ) return SQLITE_TOOBIG;
    if( need>nAlloc ){
      if( nAlloc==0 ) nAlloc = 4096;
 -    while( nAlloc<need ) nAlloc *= 2;
@@ -1771,31 +1267,35 @@ patch applies to staged DoltLite sources only.
      pthread_mutex_lock(&pSrv->mutex);
      if( nAlloc-p->nBodyAlloc > SERVER_BODY_BUFFER_MAX-pSrv->nBodyAlloc ){
        pthread_mutex_unlock(&pSrv->mutex);
-@@ -1659,7 +1708,8 @@
+@@ -613,7 +640,8 @@ static int pendingAppendBody(DoltliteServer *pSrv, PendingConn *p,
      }
      pSrv->nBodyAlloc += nAlloc-p->nBodyAlloc;
      pthread_mutex_unlock(&pSrv->mutex);
--    rc = remoteSrvGrowBuf(&p->pBody, &p->nBodyAlloc, nAlloc);
-+    rc = remoteSrvGrowBuf(&p->pBody, &p->nBodyAlloc, nAlloc,
-+                          pSrv->maxRequestBytes);
+-    rc = remoteSrvGrowRespBuf(0, &p->pBody, &p->nBodyAlloc, nAlloc);
++    rc = remoteSrvGrowRespBuf(0, &p->pBody, &p->nBodyAlloc, nAlloc,
++                              pSrv->maxRequestBytes);
      if( rc!=SQLITE_OK ){
        pthread_mutex_lock(&pSrv->mutex);
        pSrv->nBodyAlloc -= nAlloc-p->nBodyAlloc;
-@@ -1835,7 +1885,10 @@
+@@ -787,7 +815,12 @@ static int pendingIngest(DoltliteServer *pSrv, PendingConn *p){
        }else if( pendingAppendBody(pSrv, p, aData, n)!=SQLITE_OK ){
          pendingClose(pSrv, p);
          return 1;
 -      }else if( p->nBody<p->contentLength ){
 +      }else{
-+        if( pSrv->bSessionLoopbackTransfer ) p->startMs = monotonicMs();
++        if( pSrv->bSessionLoopbackTransfer ){
++          p->startMs = doltliteMonotonicMs();
++        }
 +      }
 +      if( p->nBody<p->contentLength ){
          p->bReadAgain = 1;
          return 0;
        }
+diff --git a/doltlite_remotesrv.h b/doltlite_remotesrv.h
+index 73d4e10..37aa8ce 100644
 --- a/doltlite_remotesrv.h
 +++ b/doltlite_remotesrv.h
-@@ -13,6 +13,7 @@
+@@ -13,6 +13,7 @@ typedef struct DoltliteServeOpts {
    const char *audience;
    int timeoutMs;
    const char *zVfsName;
@@ -1803,3 +1303,180 @@ patch applies to staged DoltLite sources only.
  } DoltliteServeOpts;
  
  int doltliteServe(const char *zDir, int port, const char *zBindAddr);
+diff --git a/doltlite_remotesrv_http.c b/doltlite_remotesrv_http.c
+index e386424..b57ce51 100644
+--- a/doltlite_remotesrv_http.c
++++ b/doltlite_remotesrv_http.c
+@@ -335,20 +335,21 @@ int remoteSrvGrowRespBuf(
+   DoltliteServer *pSrv,
+   u8 **pp,
+   i64 *pnAlloc,
+-  i64 need
++  i64 need,
++  i64 maxBytes
+ ){
+   i64 nOld = *pnAlloc;
+   i64 nNew;
+   i64 nDelta = 0;
+   u8 *pTmp;
+ 
+-  if( need<0 || need>MAX_RESPONSE_BYTES ) return SQLITE_TOOBIG;
++  if( maxBytes<0 || need<0 || need>maxBytes ) return SQLITE_TOOBIG;
+   if( need<=nOld ) return SQLITE_OK;
+ 
+   nNew = nOld>0 ? nOld : (i64)4096;
+   while( nNew<need ){
+-    if( nNew > MAX_RESPONSE_BYTES/2 ){
+-      nNew = MAX_RESPONSE_BYTES;
++    if( nNew > maxBytes/2 ){
++      nNew = maxBytes;
+       break;
+     }
+     nNew *= 2;
+@@ -386,6 +387,7 @@ int remoteSrvGrowRespBuf(
+ ** before Content-Length is allocated. */
+ static int parseRequestHeaders(
+   const char *zPrefix, int nPrefix, int nHeader,
++  int maxRequestBytes,
+   char *zMethod, int nMethodMax,
+   char *zPath, int nPathMax,
+   char *zAuth, int nAuthMax,
+@@ -454,7 +456,8 @@ static int parseRequestHeaders(
+       }else{
+         uint64_t nValue = 0;
+         int rc = doltliteParseDecimal(
+-            hdr.zValue, hdr.zValue + hdr.nValue, MAX_REQUEST_BYTES, &nValue);
++            hdr.zValue, hdr.zValue + hdr.nValue,
++            (uint64_t)maxRequestBytes, &nValue);
+         seenContentLength = 1;
+         if( rc==DOLTLITE_DECIMAL_RANGE ) contentRc = -2;
+         else if( rc!=DOLTLITE_DECIMAL_OK ) contentRc = -1;
+@@ -490,6 +493,7 @@ int requestHeaderStatus(
+   int rc;
+ 
+   rc = parseRequestHeaders(zPrefix, nPrefix, nHeader,
++                           pSrv->maxRequestBytes,
+                            zMethod, sizeof(zMethod), zPath, sizeof(zPath),
+                            zAuth, sizeof(zAuth), pContentLength, &contentRc);
+   if( rc!=0 ) return 400;
+@@ -746,7 +750,8 @@ static void handleGetChunks(DoltliteServer *pSrv, ChunkStore *pStore,
+         bTooLarge = 1;
+         goto get_chunks_done;
+       }
+-      rc = remoteSrvGrowRespBuf(pSrv, &pOut, &nAlloc, nOut+add);
++      rc = remoteSrvGrowRespBuf(pSrv, &pOut, &nAlloc, nOut+add,
++                                MAX_RESPONSE_BYTES);
+       if( rc!=SQLITE_OK ){
+         bTooLarge = (rc==SQLITE_TOOBIG);
+         bBudgetExceeded = (rc==SQLITE_BUSY);
+@@ -824,10 +829,11 @@ static void handleGetChunk(DoltliteServer *pSrv, ChunkStore *pStore,
+   sendStoredChunk(pSrv, pStore, fd, &hash);
+ }
+ 
+-static int remoteSrvStoreChunkBatch(
++static int remoteSrvStoreChunkBatchWithLimit(
+   ChunkStore *pStore,
+   const u8 *pBody,
+-  int nBody
++  int nBody,
++  int maxChunkBytes
+ ){
+   int offset = 0;
+   int rc;
+@@ -850,8 +856,11 @@ static int remoteSrvStoreChunkBatch(
+         | ((u32)pBody[offset+3] << 24);
+     offset += 4;
+ 
+-    if( (i64)len > MAX_CHUNK_BYTES
+-     || len > (u32)(nBody - offset) ){
++    if( len > (u32)maxChunkBytes ){
++      rc = SQLITE_TOOBIG;
++      goto store_error;
++    }
++    if( len > (u32)(nBody - offset) ){
+       rc = SQLITE_PROTOCOL;
+       goto store_error;
+     }
+@@ -873,9 +882,19 @@ store_error:
+   return rc;
+ }
+ 
+-static void handlePostChunks(ChunkStore *pStore, DoltliteConn *fd,
++static int remoteSrvStoreChunkBatch(ChunkStore *pStore,
++                                    const u8 *pBody, int nBody){
++  return remoteSrvStoreChunkBatchWithLimit(
++      pStore, pBody, nBody, MAX_CHUNK_BYTES
++  );
++}
++
++static void handlePostChunks(DoltliteServer *pSrv, ChunkStore *pStore,
++                             DoltliteConn *fd,
+                              const u8 *pBody, int nBody){
+-  int rc = remoteSrvStoreChunkBatch(pStore, pBody, nBody);
++  int rc = remoteSrvStoreChunkBatchWithLimit(
++      pStore, pBody, nBody, pSrv->maxChunkBytes
++  );
+   if( rc==SQLITE_PROTOCOL ){
+     sendBadRequest(fd);
+     return;
+@@ -1480,6 +1499,7 @@ void handleRequest(
+     return;
+   }
+   rc = parseRequestHeaders(zPrefix, nPrefix, nHeader,
++                           pSrv->maxRequestBytes,
+                            zMethod, sizeof(zMethod),
+                            zPath, sizeof(zPath),
+                            zAuth, sizeof(zAuth),
+@@ -1605,7 +1625,7 @@ void handleRequest(
+       handleGetChunks(pSrv, pStore, fd, pBody, nBody);
+       break;
+     case REMOTE_ROUTE_POST_CHUNKS:
+-      handlePostChunks(pStore, fd, pBody, nBody);
++      handlePostChunks(pSrv, pStore, fd, pBody, nBody);
+       break;
+     case REMOTE_ROUTE_POST_COMMIT:
+       handleCommit(pStore, fd);
+diff --git a/doltlite_remotesrv_int.h b/doltlite_remotesrv_int.h
+index fb727b6..bc4efae 100644
+--- a/doltlite_remotesrv_int.h
++++ b/doltlite_remotesrv_int.h
+@@ -25,10 +25,14 @@
+ #define SERVER_DEFAULT_TIMEOUT_MS 30000
+ #define MAX_HEADER_SIZE 4096
+ 
+-/* Unauthenticated protocol caps. Response matches HTTP_RESP_MAX_BYTES so
+-** batch get-chunks cannot materialize an unbounded reply. */
+-#define MAX_CHUNK_BYTES    ((i64)1024 * 1024 * 1024)
+-#define MAX_REQUEST_BYTES  MAX_CHUNK_BYTES
++/* Public protocol caps. Response matches HTTP_RESP_MAX_BYTES so batch
++** get-chunks cannot materialize an unbounded reply. */
++#define MAX_CHUNK_BYTES    (64 * 1024 * 1024)
++#define MAX_REQUEST_BYTES  (128 * 1024 * 1024)
++/* Session-owned loopback transfers may exceed the public request and chunk
++** caps, but remain bounded by the native signed-int body length. */
++#define MAX_REQUEST_BYTES_MAX 0x7fffffff
++#define MAX_CHUNK_BYTES_MAX (MAX_REQUEST_BYTES_MAX - (PROLLY_HASH_SIZE + 4))
+ #define MAX_RESPONSE_BYTES MAX_REQUEST_BYTES
+ 
+ #define SERVER_BODY_MIN_RATE     (64 * 1024)
+@@ -115,7 +115,10 @@ struct DoltliteServer {
+   int nQueue;
+   int activeFd[SERVER_WORKERS];
+   int timeoutMs;
++  int bSessionLoopbackTransfer;
++  int maxRequestBytes;
++  int maxChunkBytes;
+   sqlite3_vfs *pVfs;
+   int bHostFilesystem;
+   PendingConn *aPending;
+   i64 nBodyAlloc;
+@@ -172,7 +179,8 @@ int remoteSrvGrowRespBuf(
+   DoltliteServer *pSrv,
+   u8 **pp,
+   i64 *pnAlloc,
+-  i64 need
++  i64 need,
++  i64 maxBytes
+ );
+ int remoteSrvLockAndForceRefresh(ChunkStore *pStore);
+ 

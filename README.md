@@ -5,7 +5,7 @@ This project is a fork of [`Rusqlite`](https://github.com/rusqlite/rusqlite) usi
 The Rust wrapper is synced to upstream `rusqlite` commit `0f491a0e19d7a956031ea4ce354e085680766b28` and requires SQLite 3.45.3 or newer.
 
 The pristine DoltLite sources under `libdoltlite-sys/doltlite/` are pinned to
-master snapshot `ffa0eafa93ab695f7863703a2cdaaa3fb7663374` from 2026-10-30.
+master snapshot `8c6837530e472b64bf8610381d45c4283d637695` from 2026-12-10.
 Regeneration fetches that exact commit; RusqDoltLite-specific native behavior
 is maintained in numbered patches under `libdoltlite-sys/patches/`.
 

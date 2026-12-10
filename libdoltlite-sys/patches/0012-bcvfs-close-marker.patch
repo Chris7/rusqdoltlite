@@ -1,0 +1,29 @@
+Subject: [PATCH] Do not append clean-close markers to published CBS files
+Base: DoltLite 8c6837530e472b64bf8610381d45c4283d637695 with patches 0001-0011
+
+CBS may publish the logical database before a SQLite handle closes. Appending
+the optional clean-close root marker afterward creates a local dirty block and
+can make the published manifest collide with that block. Keep the optional WAL
+checkpoint and zero-tail trim behavior, while skipping only this marker for a
+file identified by the existing BCV_FCNTL_FD control.
+
+diff --git a/doltlite.c b/doltlite.c
+--- a/doltlite.c
++++ b/doltlite.c
+@@ -509536,6 +509536,16 @@ static void csWriteCleanCloseMarker(struct ChunkStore *cs){
+     if( wroteCheckpoint ) goto done;
+   }
+ 
++  /* BCV_FCNTL_FD identifies this CBS-owned virtual file. Clean-close
++  ** markers extend remote databases after their manifest was published. */
++  {
++    enum { BCV_FCNTL_FD = 82460214 };
++    struct BcvfsFile *pBcvfsFile = 0;
++    if( sqlite3OsFileControl(cs->file.pFile, BCV_FCNTL_FD, &pBcvfsFile)==SQLITE_OK
++     && pBcvfsFile
++    ) goto done;
++  }
++
+   markerStart = cs->file.iFileSize;
+   if( markerStart <= 0 ) goto done;
+   markerEnd = markerStart + (i64)sizeof(rootRec);
