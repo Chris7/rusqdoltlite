@@ -133,6 +133,13 @@ mod build_bundled {
         // conflicts with <winsock2.h> on current Windows SDKs.
         if win_target() {
             cfg.define("WIN32_LEAN_AND_MEAN", None);
+            // The enlarged amalgamation exceeds the ordinary COFF section
+            // limit once function and data sections are enabled.
+            if cfg.get_compiler().is_like_msvc() {
+                cfg.flag("/bigobj");
+            } else {
+                cfg.flag("-Wa,-mbig-obj");
+            }
         }
 
         if remote_supported {
