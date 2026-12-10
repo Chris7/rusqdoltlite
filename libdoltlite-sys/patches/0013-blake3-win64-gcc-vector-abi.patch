@@ -1,0 +1,28 @@
+Subject: [PATCH] Avoid Win64 GCC debug BLAKE3 vector alignment faults
+
+GCC's Win64 ABI can misalign wide-vector helper arguments and returns in the
+unoptimized build used by Windows GNU CI. Disable only the AVX2 and AVX512
+kernels for unoptimized Win64 GCC builds; retain SSE4.1 and keep optimized
+builds and other targets fully accelerated.
+
+---
+diff --git a/doltlite.c b/doltlite.c
+--- a/doltlite.c
++++ b/doltlite.c
+@@ -304595,6 +304595,16 @@
+ #define BLAKE3_NO_AVX512 1
+ #endif
+ #endif
++#if defined(_WIN64) && defined(__GNUC__) && !defined(__clang__) \
++ && !defined(__OPTIMIZE__)
++/* GCC Win64 misaligns wide-vector helper arguments and returns at -O0. */
++#ifndef BLAKE3_NO_AVX2
++#define BLAKE3_NO_AVX2 1
++#endif
++#ifndef BLAKE3_NO_AVX512
++#define BLAKE3_NO_AVX512 1
++#endif
++#endif
+ #endif /* DOLTLITE_BLAKE3_SIMD_OBJECTS */
+ /************** Begin file doltlite_parse.h **********************************/
+ #ifndef DOLTLITE_PARSE_H

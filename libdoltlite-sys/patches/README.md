@@ -89,6 +89,10 @@ The feature probes show why patches `0001`-`0010` still apply:
   `SQLITE_NOTFOUND` with a null output for `BCV_FCNTL_FD`; a 0.38.26 database
   reopened with its rows and history, accepted a new commit, and reopened with
   both rows and commits.
+- `0013` disables BLAKE3's AVX2 and AVX512 kernels only in unoptimized Win64
+  GCC builds. GCC 15's Win64 ABI misaligns wide-vector helper arguments and
+  returns in this configuration. SSE4.1 remains enabled; optimized builds and
+  other targets retain full dispatch.
 
 Two new trailer tests reject a space in a field name and a control byte in a
 field value. The pristine parser only checks for a colon. Both tests pass with
