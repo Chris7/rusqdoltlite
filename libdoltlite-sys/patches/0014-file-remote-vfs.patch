@@ -1,6 +1,6 @@
 --- a/doltlite.c
 +++ b/doltlite.c
-@@ -572703,13 +572703,47 @@
+@@ -643203,10 +643203,44 @@
        SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_MAIN_DB);
  }
  
@@ -38,19 +38,16 @@
 +  return pRemote;
 +}
 +
- DoltliteRemote *doltliteRemoteOpenReadOnly(
-   sqlite3_vfs *pVfs,
-   const char *zUrl
- ){
+ DoltliteRemote *doltliteRemoteOpenReadOnly(sqlite3_vfs *pVfs, const char *zUrl){
    if( strncmp(zUrl, "file://", 7)==0 ){
 -    return fsRemoteOpen(pVfs, zUrl + 7,
 -                        SQLITE_OPEN_READONLY | SQLITE_OPEN_MAIN_DB);
 +    return doltliteFileRemoteOpen(pVfs, zUrl,
 +                                  SQLITE_OPEN_READONLY | SQLITE_OPEN_MAIN_DB);
    }
-   if( strncmp(zUrl, "http://", 7)==0 || strncmp(zUrl, "https://", 8)==0 ){
-     return doltliteHttpRemoteOpen(zUrl);
-@@ -588077,7 +588077,8 @@
+   if( sqlite3_strnicmp(zUrl, "http://", 7)==0
+    || sqlite3_strnicmp(zUrl, "https://", 8)==0 ){
+@@ -645688,8 +645722,9 @@
  ){
    DoltliteRemote *pRemote = 0;
    if( strncmp(zUrl, "file://", 7)==0 ){
@@ -59,6 +56,6 @@
 +    pRemote = bWrite ? doltliteFileRemoteOpen(
 +        pVfs, zUrl, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_MAIN_DB
 +    ) : doltliteRemoteOpenReadOnly(pVfs, zUrl);
-     doltliteRemoteSetBusyHandler(pRemote, remoteSqlBusyHandler, db);
-     return pRemote;
-   }
+   }else if( sqlite3_strnicmp(zUrl, "http://", 7)==0
+          || sqlite3_strnicmp(zUrl, "https://", 8)==0 ){
+     pRemote = doltliteHttpRemoteOpen(zUrl);

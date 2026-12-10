@@ -13,7 +13,7 @@ index 7c71fc7..c32c95d 100644
  #define SHA256_Init bcv_browser_sha256_init
  #define SHA256_Update bcv_browser_sha256_update
 diff --git a/bcv_int.h b/bcv_int.h
-index e87d37f..cab99d4 100644
+index 5e25de2..c0ad602 100644
 --- a/bcv_int.h
 +++ b/bcv_int.h
 @@ -572,6 +572,8 @@ struct BcvContainer {
@@ -34,10 +34,10 @@ index e87d37f..cab99d4 100644
  #define BCV_SESSION_GC_GUARD_WRITER 1
  #define BCV_SESSION_GC_GUARD_SWEEP 2
 diff --git a/bcvmodule.c b/bcvmodule.c
-index 862a5e7..3902f4a 100644
+index 4baddac..c04949e 100644
 --- a/bcvmodule.c
 +++ b/bcvmodule.c
-@@ -2177,8 +2177,12 @@ static void bcvGoogleDestroy(
+@@ -2187,8 +2187,12 @@ static void bcvGoogleDestroy(
  ** built-in cloud modules, so every request (including list/create/delete)
  ** is signed before it is handed to the common curl dispatcher.
  */
@@ -51,7 +51,7 @@ index 862a5e7..3902f4a 100644
  struct BcvS3 {
    char *zAccessKey;
    char *zSecretKey;
-@@ -2238,6 +2242,16 @@ static int bcvS3ValidText(const char *z, int bSlash){
+@@ -2248,6 +2252,16 @@ static int bcvS3ValidText(const char *z, int bSlash){
    return 1;
  }
  
@@ -68,7 +68,7 @@ index 862a5e7..3902f4a 100644
  /* Reject dot path segments. A path-style endpoint or an HTTP gateway may
  ** normalize these segments even when CURLOPT_PATH_AS_IS preserves them on
  ** the wire, which would let a configured bucket/prefix escape its scope. */
-@@ -2318,6 +2332,7 @@ static int bcvS3Open(
+@@ -2328,6 +2342,7 @@ static int bcvS3Open(
    BcvS3 *p = 0;
    const char *zSlash;
    const char *zNewline;
@@ -76,7 +76,7 @@ index 862a5e7..3902f4a 100644
    int rc = SQLITE_OK;
    (void)pCtx;
    *pp = 0;
-@@ -2378,12 +2393,21 @@ static int bcvS3Open(
+@@ -2388,12 +2403,21 @@ static int bcvS3Open(
      return SQLITE_ERROR;
    }
    zNewline = strchr(zSecret, '\n');
@@ -100,7 +100,7 @@ index 862a5e7..3902f4a 100644
      return SQLITE_ERROR;
    }
    for(i=0; zSecret[i]; i++){
-@@ -2398,12 +2422,28 @@ static int bcvS3Open(
+@@ -2408,12 +2432,28 @@ static int bcvS3Open(
    if( p==0 ) return SQLITE_NOMEM;
    memset(p, 0, sizeof(BcvS3));
    p->nMaxResults = nMaxResults;
@@ -135,7 +135,7 @@ index 862a5e7..3902f4a 100644
    p->zRegion = sqlite3_mprintf("%s", zRegion);
    p->zBucket = zSlash
        ? sqlite3_mprintf("%.*s", (int)(zSlash-zContainer), zContainer)
-@@ -2520,12 +2560,19 @@ static char *bcvS3Path(BcvS3 *p, const char *zObject){
+@@ -2530,12 +2570,19 @@ static char *bcvS3Path(BcvS3 *p, const char *zObject){
  static void bcvS3Hmac(
    const u8 *aKey, int nKey, const u8 *aData, int nData, u8 *aOut
  ){
@@ -156,7 +156,7 @@ index 862a5e7..3902f4a 100644
    BcvS3 *p, sqlite3_bcv_job *pCtx, sqlite3_bcv_request *pReq,
    int eMethod, const char *zPath, const char *zQuery,
    const char *zMatchName, const char *zMatch, const char *zContentType,
-@@ -2659,6 +2706,146 @@ static int bcvS3Sign(
+@@ -2669,6 +2716,146 @@ static int bcvS3Sign(
    return rc;
  }
  
@@ -303,7 +303,7 @@ index 862a5e7..3902f4a 100644
  static char *bcvS3Md5Tag(const void *pData, int nData){
    char *zTag;
    if( pData==0 || nData!=MD5_DIGEST_LENGTH ) return 0;
-@@ -2714,6 +2901,336 @@ static void bcvS3Fetch(
+@@ -2724,6 +2911,336 @@ static void bcvS3Fetch(
    sqlite3_free(zTag);
  }
  
@@ -640,7 +640,7 @@ index 862a5e7..3902f4a 100644
  static void bcvS3Put(
    sqlite3_bcv_container *pCont, sqlite3_bcv_job *pCtx, const char *zFile,
    const unsigned char *aData, int nData, const char *zETag
-@@ -2724,12 +3241,35 @@ static void bcvS3Put(
+@@ -2734,12 +3251,35 @@ static void bcvS3Put(
    char *zPath = zObject ? bcvS3Path(p, zObject) : 0;
    const char *zMatchName = zETag ? (zETag[0]=='*' && zETag[1]=='\0'
        ? "if-none-match" : "if-match") : 0;
@@ -676,7 +676,7 @@ index 862a5e7..3902f4a 100644
    pReq = sqlite3_bcv_job_request(pCtx, (void*)"ETag", bcvModulePutCb);
    if( pReq && zObject && zPath ){
      bcvS3Sign(p, pCtx, pReq, SQLITE_BCV_METHOD_PUT, zPath, 0,
-@@ -2967,8 +3507,6 @@ static void bcvS3List(
+@@ -2977,8 +3517,6 @@ static void bcvS3List(
  ){
    bcvS3ListFiles(pCont, pCtx, 0);
  }
@@ -685,7 +685,7 @@ index 862a5e7..3902f4a 100644
  int bcvInstallBuiltinModules(void){
  #ifndef __EMSCRIPTEN__
    static sqlite3_bcv_module mAzure = {
-@@ -3001,7 +3539,6 @@ int bcvInstallBuiltinModules(void){
+@@ -3011,7 +3549,6 @@ int bcvInstallBuiltinModules(void){
    if( rc==SQLITE_OK ){
      rc = bcvCreateModuleUnsafe("google", &mGoogle, 0);
    }
@@ -693,7 +693,7 @@ index 862a5e7..3902f4a 100644
    if( rc==SQLITE_OK ){
      static sqlite3_bcv_module mS3 = {
        bcvS3Open,
-@@ -3015,6 +3552,5 @@ int bcvInstallBuiltinModules(void){
+@@ -3025,6 +3562,5 @@ int bcvInstallBuiltinModules(void){
      };
      rc = bcvCreateModuleUnsafe("s3", &mS3, 0);
    }
@@ -701,7 +701,7 @@ index 862a5e7..3902f4a 100644
    return rc;
  }
 diff --git a/bcvmodule.h b/bcvmodule.h
-index 88b5cb4..2746890 100644
+index 28cc1fe..beef742 100644
 --- a/bcvmodule.h
 +++ b/bcvmodule.h
 @@ -164,6 +164,23 @@ int sqlite3_bcv_request_set_bearer_auth(
@@ -729,12 +729,12 @@ index 88b5cb4..2746890 100644
  ** Set the body of an HTTP(S) request. This is meaningful for PUT and POST
  ** requests. Parameter aData must point to a buffer nData bytes in size
 diff --git a/bcvutil.c b/bcvutil.c
-index 36680b9..6bab93b 100644
+index 552d775..ed454c7 100644
 --- a/bcvutil.c
 +++ b/bcvutil.c
-@@ -232,8 +232,12 @@ struct sqlite3_bcv_request {
-   int eMethod;                    /* SQLITE_BCV_METHOD_GET/PUT/POST/DELETE */
-   int nRetry;                     /* # of times request has already failed */
+@@ -235,8 +235,12 @@ struct sqlite3_bcv_request {
+   int bCallbackRetry;             /* Callback rejected a successful response */
+   int iCallbackRetryDelay;        /* Existing backoff delay for callback retry */
    int bBearerAuth;                /* Request uses refreshable Bearer auth */
 +  int bCustomAuthRefresh;         /* Request uses module-specific auth refresh */
    int bSkipAuthRefresh;           /* Unauthorized callback just returned a token */
@@ -745,7 +745,7 @@ index 36680b9..6bab93b 100644
    i64 iRetryTime;                 /* Do not retry before this time */
    char *zUri;                     /* URI */
    char *zUriLog;                  /* URI value for logging */
-@@ -5301,11 +5305,13 @@ void sqlite3_bcv_request_set_method(sqlite3_bcv_request *pReq, int eMethod){
+@@ -5304,11 +5308,13 @@ void sqlite3_bcv_request_set_method(sqlite3_bcv_request *pReq, int eMethod){
  }
  void sqlite3_bcv_request_set_uri(sqlite3_bcv_request *pReq, const char *zUri){
    if( pReq ){
@@ -759,7 +759,7 @@ index 36680b9..6bab93b 100644
      pReq->zUriLog = bcvStrdupRc(&pReq->pJob->rc, zUri);
    }
  }
-@@ -5678,6 +5684,27 @@ static int bcvContainerRefreshAuth(
+@@ -5685,6 +5691,27 @@ static int bcvContainerRefreshAuth(
    );
  }
  
@@ -787,7 +787,7 @@ index 36680b9..6bab93b 100644
  int sqlite3_bcv_request_set_bearer_auth(
    sqlite3_bcv_job *pJob,
    sqlite3_bcv_request *pReq,
-@@ -5696,6 +5723,51 @@ int sqlite3_bcv_request_set_bearer_auth(
+@@ -5703,6 +5730,51 @@ int sqlite3_bcv_request_set_bearer_auth(
    return rc;
  }
  
@@ -839,7 +839,7 @@ index 36680b9..6bab93b 100644
  static int bcvRequestReplaceBearerHeader(
    BcvDispatchReq *pReq,
    const char *zToken
-@@ -5732,6 +5804,11 @@ static int bcvDispatchRequestAuth(
+@@ -5739,6 +5811,11 @@ static int bcvDispatchRequestAuth(
  ){
    char *zToken = 0;
    int rc;
@@ -851,7 +851,7 @@ index 36680b9..6bab93b 100644
    if( !pReq->bBearerAuth ) return SQLITE_NOTFOUND;
    rc = bcvContainerRefreshAuth(pReq->pJob->pCont,eReason,&zToken);
    if( rc==SQLITE_OK && (zToken==0 || zToken[0]=='\0') ) rc = SQLITE_AUTH;
-@@ -5756,6 +5833,9 @@ static void bcvDispatchReqFree(BcvDispatchReq *pReq){
+@@ -5763,6 +5840,9 @@ static void bcvDispatchReqFree(BcvDispatchReq *pReq){
    sqlite3_free(pReq->zStatus);
    sqlite3_free(pReq->body.aData);
    sqlite3_free(pReq->hdr.aData);
@@ -861,7 +861,22 @@ index 36680b9..6bab93b 100644
    sqlite3_free(pReq);
  }
  
-@@ -6224,9 +6304,10 @@ static int bcvBrowserRequest(BcvDispatchReq *request){
+@@ -6231,9 +6311,25 @@ static int bcvBrowserRequest(BcvDispatchReq *request){
++static int bcvCurlDebugSuppressRequest(BcvDispatchReq *pReq){
++  return pReq && pReq->zUriLog
++      && (pReq->zUri==0 || strcmp(pReq->zUriLog, pReq->zUri)!=0);
++}
++#ifdef BCV_DEBUG_LOOPBACK_HTTP
++int bcv_test_curl_debug_should_suppress(
++  const char *zUri, const char *zUriLog
++){
++  BcvDispatchReq req = {0};
++  req.zUri = (char*)zUri;
++  req.zUriLog = (char*)zUriLog;
++  return bcvCurlDebugSuppressRequest(&req);
++}
++#endif
++
  static int bcvCurlDebug(
    CURL *pCurl, curl_infotype eType, char *pData, size_t nData, void *pCtx
  ){
@@ -869,11 +884,11 @@ index 36680b9..6bab93b 100644
    const char *zPrefix;
    (void)pCurl;
 -  (void)pCtx;
-+  if( pReq && pReq->zUriLog ) return 0;
++  if( bcvCurlDebugSuppressRequest(pReq) ) return 0;
    if( eType==CURLINFO_TEXT ){
      zPrefix = "* ";
    }else{
-@@ -6381,7 +6462,9 @@ static void bcvDispatchJobUpdate(BcvDispatchJob *pJob){
+@@ -6388,7 +6469,9 @@ static void bcvDispatchJobUpdate(BcvDispatchJob *pJob){
  
      /* Refresh bearer credentials at the actual dispatch boundary. Requests
      ** may remain in pPending while earlier uploads are still running. */
@@ -884,7 +899,7 @@ index 36680b9..6bab93b 100644
        int rcAuth = bcvDispatchRequestAuth(pReq, SQLITE_BCV_AUTH_REQUEST);
        if( rcAuth!=SQLITE_OK ){
          pJob->rc = rcAuth==SQLITE_NOMEM ? rcAuth : SQLITE_IOERR_AUTH;
-@@ -6451,6 +6534,7 @@ static void bcvDispatchJobUpdate(BcvDispatchJob *pJob){
+@@ -6458,6 +6541,7 @@ static void bcvDispatchJobUpdate(BcvDispatchJob *pJob){
      if( p->bVerbose ){
        curl_easy_setopt(pCurl, CURLOPT_VERBOSE, 1L);
        curl_easy_setopt(pCurl, CURLOPT_DEBUGFUNCTION, bcvCurlDebug);
@@ -892,7 +907,7 @@ index 36680b9..6bab93b 100644
      }
  
      curl_multi_add_handle(p->pMulti, pCurl);
-@@ -6628,7 +6712,7 @@ static int bcvDispatchBrowserReply(BcvDispatchReq *pReq, int *piDelay){
+@@ -6646,7 +6730,7 @@ static int bcvDispatchBrowserReply(BcvDispatchReq *pReq, int *piDelay){
    int bRetry = 0;
    *piDelay = 0;
  
@@ -901,7 +916,7 @@ index 36680b9..6bab93b 100644
     && (eStatus==HTTP_UNAUTHORIZED || eStatus==HTTP_AUTH_ERROR)
    ){
      if( pReq->nAuthRetry==0 ){
-@@ -6907,7 +6991,7 @@ int bcvDispatchRun(BcvDispatch *p, struct curl_waitfd *aFd, int nFd, int ms){
+@@ -6939,7 +7023,7 @@ int bcvDispatchRun(BcvDispatch *p, struct curl_waitfd *aFd, int nFd, int ms){
        const char *zStatus = 0;
        eStatus = sqlite3_bcv_request_status(pReq, &zStatus);
      }
@@ -910,7 +925,7 @@ index 36680b9..6bab93b 100644
       && pReq->nAuthRetry==0
       && (eStatus==HTTP_UNAUTHORIZED || eStatus==HTTP_AUTH_ERROR)
      ){
-@@ -6927,7 +7011,7 @@ int bcvDispatchRun(BcvDispatch *p, struct curl_waitfd *aFd, int nFd, int ms){
+@@ -6959,7 +7043,7 @@ int bcvDispatchRun(BcvDispatch *p, struct curl_waitfd *aFd, int nFd, int ms){
          bcvBufferZero(&pReq->body);
          bcvBufferZero(&pReq->hdr);
        }
@@ -920,10 +935,10 @@ index 36680b9..6bab93b 100644
        bRetry = bcvDispatchShouldRetry(pReq, &iDelay);
      }
 diff --git a/blockcachevfs.c b/blockcachevfs.c
-index cdd4e9e..cebe0ba 100644
+index 8fcf390..c914e10 100644
 --- a/blockcachevfs.c
 +++ b/blockcachevfs.c
-@@ -265,6 +265,10 @@ struct sqlite3_bcvfs {
+@@ -263,6 +263,10 @@ struct sqlite3_bcvfs {
    void *pAuthRefreshCtx;
    int(*xAuthRefresh)(void*, const char*, const char*, const char*, int, char**);
  
@@ -934,7 +949,7 @@ index cdd4e9e..cebe0ba 100644
    /* Optional progress callback for upload-plan and completed-block events. */
    void *pUploadProgressCtx;
    void(*xUploadProgress)(void*, int, sqlite3_int64, sqlite3_int64);
-@@ -1722,6 +1726,11 @@ static int bcvfsContainerGetBcv(
+@@ -1732,6 +1736,11 @@ static int bcvfsContainerGetBcv(
          pCont->zStorage, pCont->zAccount, pCont->zContainer
      );
    }
@@ -946,7 +961,7 @@ index cdd4e9e..cebe0ba 100644
    if( rc==SQLITE_OK ){
      rc = bcvDispatchNew(&pWrapper->pDisp);
      if( rc!=SQLITE_OK ){
-@@ -6773,6 +6782,17 @@ int sqlite3_bcvfs_auth_refresh_callback(
+@@ -6874,6 +6883,17 @@ int sqlite3_bcvfs_auth_refresh_callback(
    return SQLITE_OK;
  }
  

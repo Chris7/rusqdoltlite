@@ -216,7 +216,7 @@ a later clean GET fetches and reads the verified block. The expected-size
 signal applies only to immutable-block fetches. Conditional 304 responses and
 variable-size metadata keep native behavior.
 
-`0020-local-writes-only.patch` adds an opt-in VFS mode that leaves ordinary
+`0028-local-writes-only.patch` adds an opt-in VFS mode that leaves ordinary
 SQLite writes in the bounded local dirty-block cache and disables automatic
 staging, including the separate session staging path. When cache pressure
 cannot be relieved by evicting clean blocks, SQLite receives `SQLITE_FULL`
@@ -301,9 +301,12 @@ of the same request after a bearer-authenticated 401/403. A retryable failure
 gets at most one immediate retry because synchronous worker XHR cannot yield
 to a timer. Browser requests use only explicit authorization headers and
 reject same-origin requests by default. The R2 grant patch later in this series
-adds S3 direct writes for browser VFS sessions. Browser block-name MD5 and
-session SHA-256 use RustCrypto wrappers; native CBS continues using libcurl and
-OpenSSL.
+adds S3 direct writes for browser VFS sessions. Browser callback-requested
+retries for invalid successful responses are queued before the request is freed,
+preserving the same bounded retry lifecycle as native CBS. Browser retries are
+immediate because synchronous worker XHR cannot yield to a timer. Browser
+block-name MD5 and session SHA-256 use RustCrypto wrappers; native CBS continues
+using libcurl and OpenSSL.
 
 `0030-r2-write-grants-and-browser-sigv4.patch` adds S3 to the Emscripten CBS
 build and signs browser requests with the same SigV4 fields and SHA-256 bytes
@@ -332,9 +335,10 @@ tracking and CRC32C validation. A custom endpoint or emulator must allow the
 app origin, Authorization, Content-Type, and X-Goog-Hash request headers and
 expose those two response headers.
 
-Debug builds also allow the write-grant callback and returned upload URL to use
-HTTP only for localhost and loopback IPs, so local test servers can exercise
-the direct-write path. Release builds require HTTPS.
+`0031-debug-loopback-grant-url.patch` allows the write-grant callback and
+returned upload URL to use HTTP only for localhost and loopback IPs in debug
+builds, so local test servers can exercise direct writes. Release builds require
+HTTPS.
 
 `0032-browser-write-grant-same-origin.patch` permits only the explicitly marked
 per-object grant POST to use the browser page's origin. All other same-origin

@@ -1,8 +1,8 @@
 diff --git a/bcvmodule.c b/bcvmodule.c
-index 93b5d06..fbea585 100644
+index b4fa29b..ca9d488 100644
 --- a/bcvmodule.c
 +++ b/bcvmodule.c
-@@ -3155,6 +3155,7 @@ static int bcvS3ScheduleGrantPost(
+@@ -3165,6 +3165,7 @@ static int bcvS3ScheduleGrantPost(
    );
    if( pReq==0 ) return SQLITE_NOMEM;
    sqlite3_bcv_request_set_method(pReq, SQLITE_BCV_METHOD_POST);
@@ -11,7 +11,7 @@ index 93b5d06..fbea585 100644
    sqlite3_bcv_request_set_log(pReq, "S3 per-object write-grant POST");
    sqlite3_bcv_request_set_header(pReq, "Content-Type: application/json");
 diff --git a/bcvmodule.h b/bcvmodule.h
-index 2746890..3f89308 100644
+index beef742..eb4d7ed 100644
 --- a/bcvmodule.h
 +++ b/bcvmodule.h
 @@ -107,6 +107,9 @@ sqlite3_bcv_request *sqlite3_bcv_job_request(sqlite3_bcv_job*, void*,
@@ -25,18 +25,18 @@ index 2746890..3f89308 100644
  ** Values that may be passed to sqlite3_bcv_request_set_method():
  */
 diff --git a/bcvutil.c b/bcvutil.c
-index 6bab93b..3d49fae 100644
+index ed454c7..08c959f 100644
 --- a/bcvutil.c
 +++ b/bcvutil.c
-@@ -233,6 +233,7 @@ struct sqlite3_bcv_request {
-   int nRetry;                     /* # of times request has already failed */
-   int bBearerAuth;                /* Request uses refreshable Bearer auth */
+@@ -238,6 +238,7 @@ struct sqlite3_bcv_request {
    int bCustomAuthRefresh;         /* Request uses module-specific auth refresh */
-+  int bAllowSameOriginGrant;      /* Request is the signed grant POST */
    int bSkipAuthRefresh;           /* Unauthorized callback just returned a token */
    int nAuthRetry;                 /* Number of 401/403 retries */
++  int bAllowSameOriginGrant;      /* Request is the signed grant POST */
    void *pAuthRefreshApp;
-@@ -5303,6 +5304,11 @@ void sqlite3_bcv_request_set_method(sqlite3_bcv_request *pReq, int eMethod){
+   int (*xAuthRefresh)(sqlite3_bcv_job*, sqlite3_bcv_request*, void*, int);
+   void (*xAuthRefreshFree)(void*);
+@@ -5306,6 +5307,11 @@ void sqlite3_bcv_request_set_method(sqlite3_bcv_request *pReq, int eMethod){
      pReq->eMethod = eMethod;
    }
  }
@@ -48,7 +48,7 @@ index 6bab93b..3d49fae 100644
  void sqlite3_bcv_request_set_uri(sqlite3_bcv_request *pReq, const char *zUri){
    if( pReq ){
      sqlite3_free(pReq->zUri);
-@@ -6128,23 +6134,30 @@ static size_t bcvSeekFunction(void *pCtx, curl_off_t offset, int origin){
+@@ -6135,23 +6141,30 @@ static size_t bcvSeekFunction(void *pCtx, curl_off_t offset, int origin){
  
  #ifdef __EMSCRIPTEN__
  /*
@@ -86,7 +86,7 @@ index 6bab93b..3d49fae 100644
      xhr.withCredentials = false;
      xhr.responseType = "arraybuffer";
      if (timeout_seconds > 0) {
-@@ -6194,11 +6207,12 @@ EM_JS(void, bcv_http_copy_headers_js, (char *destination, size_t capacity), {
+@@ -6201,11 +6214,12 @@ EM_JS(void, bcv_http_copy_headers_js, (char *destination, size_t capacity), {
  
  /* Concrete C wrappers ensure Emscripten links the JavaScript imports. */
  int bcv_http_request(const char *method, const char *url,
@@ -104,7 +104,7 @@ index 6bab93b..3d49fae 100644
  }
  void bcv_http_clear(void){ bcv_http_clear_js(); }
  void bcv_http_copy_body(u8 *destination){ bcv_http_copy_body_js(destination); }
-@@ -6206,6 +6220,12 @@ void bcv_http_copy_headers(char *destination, size_t capacity){
+@@ -6213,6 +6227,12 @@ void bcv_http_copy_headers(char *destination, size_t capacity){
    bcv_http_copy_headers_js(destination, capacity);
  }
  
@@ -117,7 +117,7 @@ index 6bab93b..3d49fae 100644
  static int bcvBrowserRequest(BcvDispatchReq *request){
    BcvHttpHeader *header;
    const char **headers = 0;
-@@ -6240,7 +6260,8 @@ static int bcvBrowserRequest(BcvDispatchReq *request){
+@@ -6247,7 +6267,8 @@ static int bcvBrowserRequest(BcvDispatchReq *request){
    request->code = CURLE_OK;
    request->iHttpStatus = 0;
    int rc = bcv_http_request(method, request->zUri, headers, count,
@@ -127,7 +127,7 @@ index 6bab93b..3d49fae 100644
        &headers_length,
        request->pJob->pDispatch->nHttpTimeout > 0
            ? (uint32_t)request->pJob->pDispatch->nHttpTimeout : 0);
-@@ -6780,6 +6801,14 @@ static int bcvBrowserTestHasHeader(BcvHttpHeader *pList, const char *zHeader){
+@@ -6798,6 +6819,14 @@ static int bcvBrowserTestHasHeader(BcvHttpHeader *pList, const char *zHeader){
    return 0;
  }
  

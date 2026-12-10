@@ -19,6 +19,8 @@ use rusqlite::ffi::bcvutil as raw_util;
 
 unsafe extern "C" {
     fn sqlite3_bcv_config(handle: *mut raw_util::sqlite3_bcv, op: c_int, ...) -> c_int;
+    #[cfg(all(debug_assertions, not(target_os = "emscripten")))]
+    fn bcv_test_curl_debug_should_suppress(uri: *const c_char, log_uri: *const c_char) -> c_int;
 }
 
 const CHILD_ENV: &str = "RUSQ_DOLTLITE_VERBOSE_SECURITY_CHILD";
@@ -371,6 +373,34 @@ fn verbose_child() {
     assert!(
         result.is_err(),
         "the test server intentionally rejects attach"
+    );
+}
+
+#[cfg(all(debug_assertions, not(target_os = "emscripten")))]
+#[test]
+fn curl_verbose_suppresses_urls_hidden_by_safe_log_labels() {
+    let ordinary_uri = CString::new("https://r2.example/bucket/manifest.bcv")
+        .expect("ordinary URI should not contain NUL");
+    let same_uri = CString::new(ordinary_uri.as_bytes()).expect("URI copy should be valid");
+    let signed_uri = CString::new("https://r2.example/bucket/key?X-Amz-Signature=fixture-secret")
+        .expect("signed URI should not contain NUL");
+    let safe_label = CString::new("R2 direct conditional object PUT")
+        .expect("safe label should not contain NUL");
+
+    // SAFETY: The helper reads NUL-terminated strings and does not retain them.
+    assert_eq!(
+        unsafe { bcv_test_curl_debug_should_suppress(ordinary_uri.as_ptr(), same_uri.as_ptr()) },
+        0,
+    );
+    // A fixed display label keeps a presigned URL out of curl diagnostics.
+    assert_eq!(
+        unsafe { bcv_test_curl_debug_should_suppress(signed_uri.as_ptr(), safe_label.as_ptr()) },
+        1,
+    );
+    // If the actual URL is unavailable, a nonempty display label still wins.
+    assert_eq!(
+        unsafe { bcv_test_curl_debug_should_suppress(ptr::null(), safe_label.as_ptr()) },
+        1,
     );
 }
 

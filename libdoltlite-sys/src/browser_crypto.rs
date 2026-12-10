@@ -320,6 +320,11 @@ mod browser_dispatch_tests {
         ) -> c_int;
         fn bcv_browser_test_retry_attempt_count(http_status: c_int) -> c_int;
         fn bcv_browser_test_same_origin_grant_gate(is_post: c_int, mark_as_grant: c_int) -> c_int;
+        fn bcv_browser_test_callback_requested_retry(
+            callback_calls: *mut c_int,
+            retry_queued: *mut c_int,
+            retry_count: *mut c_int,
+        ) -> c_int;
     }
 
     #[test]
@@ -397,6 +402,26 @@ mod browser_dispatch_tests {
         assert_eq!(unsafe { bcv_browser_test_same_origin_grant_gate(1, 1) }, 1);
         assert_eq!(unsafe { bcv_browser_test_same_origin_grant_gate(1, 0) }, 0);
         assert_eq!(unsafe { bcv_browser_test_same_origin_grant_gate(0, 1) }, 0);
+    }
+
+    #[test]
+    fn callback_requested_retry_survives_browser_dispatch() {
+        let mut callback_calls = 0;
+        let mut retry_queued = 0;
+        let mut retry_count = 0;
+        // SAFETY: Each output pointer addresses a live c_int for the duration
+        // of the synchronous C dispatcher test helper call.
+        let result = unsafe {
+            bcv_browser_test_callback_requested_retry(
+                &mut callback_calls,
+                &mut retry_queued,
+                &mut retry_count,
+            )
+        };
+        assert_eq!(result, 0);
+        assert_eq!(callback_calls, 1);
+        assert_eq!(retry_queued, 1);
+        assert_eq!(retry_count, 1);
     }
 
     #[test]
