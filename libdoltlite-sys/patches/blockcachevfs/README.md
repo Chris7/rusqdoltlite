@@ -231,6 +231,17 @@ BLOCKCACHEVFS_TEST_PATTERN=bcvfs_session_publication.test \
 tools/run_blockcachevfs_cbs_tests
 ```
 
+`0026-read-through-full-dirty-cache.patch` lets a cache-miss read fetch a block
+directly into the caller's buffer when cache allocation is full and the normal
+staging path has an eligible unpinned dirty block. It temporarily pins that
+dirty entry as a read permit, so concurrent direct fetches still consume bounded
+cache capacity and an all-pinned cache retains its existing full/busy error.
+The requested block ID must be confirmed by the published manifest or durable
+staged-object ledger. The read uses the same fixed-size dispatch and block
+integrity checks as a cached fetch; it neither evicts nor rewrites a dirty cache
+slot or stages unrelated writes merely to answer a read. Writes and reads of
+unverified local generations retain the existing staging and error behavior.
+
 ## Upstream overlap review, 2026-12-10
 
 Compared the checked-in CBS Fossil source `50e099ad7b` (2026-07-14) with

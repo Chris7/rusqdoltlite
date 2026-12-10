@@ -3,7 +3,7 @@
 use std::fs;
 use std::io::{self, Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{
     Arc,
@@ -132,6 +132,23 @@ fn row_body(id: i64) -> String {
     format!("{prefix}{}", "x".repeat(BODY_BYTES - prefix.len()))
 }
 
+fn assert_cache_file_bound(cache: &Path, context: &str) {
+    let cache_file = cache.join("cachefile.bcv");
+    let size = fs::metadata(&cache_file)
+        .unwrap_or_else(|error| {
+            panic!(
+                "read {} size during {context}: {error}",
+                cache_file.display()
+            )
+        })
+        .len();
+    assert!(
+        size <= CACHE_BYTES as u64,
+        "cache file exceeded configured {} byte bound during {context}: {size}",
+        CACHE_BYTES
+    );
+}
+
 struct ForwardingProxy {
     stop: Arc<AtomicBool>,
     thread: Option<thread::JoinHandle<()>>,
@@ -159,11 +176,13 @@ impl ForwardingProxy {
         let requests = Arc::new(AtomicUsize::new(0));
         let put_requests = Arc::new(AtomicUsize::new(0));
         let rejected_puts = Arc::new(AtomicUsize::new(0));
+        let block_get_requests = Arc::new(AtomicUsize::new(0));
         let reject_puts = Arc::new(AtomicBool::new(false));
         let thread_stop = Arc::clone(&stop);
         let thread_requests = Arc::clone(&requests);
         let thread_put_requests = Arc::clone(&put_requests);
         let thread_rejected_puts = Arc::clone(&rejected_puts);
+        let thread_block_get_requests = Arc::clone(&block_get_requests);
         let thread_reject_puts = Arc::clone(&reject_puts);
         let thread = thread::spawn(move || {
             while !thread_stop.load(Ordering::Relaxed) {
@@ -178,6 +197,7 @@ impl ForwardingProxy {
                     &thread_requests,
                     &thread_put_requests,
                     &thread_rejected_puts,
+                    &thread_block_get_requests,
                     &thread_reject_puts,
                 );
                 if let Err(error) = result {
@@ -214,6 +234,7 @@ fn proxy_request(
     requests: &AtomicUsize,
     put_requests: &AtomicUsize,
     rejected_puts: &AtomicUsize,
+    block_get_requests: &AtomicUsize,
     reject_puts: &AtomicBool,
 ) -> io::Result<()> {
     let mut request = Vec::new();
@@ -279,10 +300,11 @@ fn proxy_request(
         }
         "/__control/stats" => {
             let body = format!(
-                "{} {} {}",
+                "{} {} {} {}",
                 requests.load(Ordering::Relaxed),
                 put_requests.load(Ordering::Relaxed),
-                rejected_puts.load(Ordering::Relaxed)
+                rejected_puts.load(Ordering::Relaxed),
+                block_get_requests.load(Ordering::Relaxed)
             );
             return control_response(stream, &body);
         }
@@ -342,7 +364,23 @@ fn proxy_request(
     }
     body.truncate(content_length);
 
-    if method.eq_ignore_ascii_case("PUT") {
+    let origin_target = if let Some(rest) = target.strip_prefix("http://") {
+        rest.find('/').map_or("/", |position| &rest[position..])
+    } else if let Some(rest) = target.strip_prefix("https://") {
+        rest.find('/').map_or("/", |position| &rest[position..])
+    } else {
+        &target
+    };
+    let path = origin_target
+        .split_once('?')
+        .map_or(origin_target, |(path, _)| path);
+    let is_block_object = path.contains("/blocks/") && path.ends_with(".bcv");
+    let is_block_put = method.eq_ignore_ascii_case("PUT") && is_block_object;
+    let is_block_get = method.eq_ignore_ascii_case("GET") && is_block_object;
+    if is_block_get {
+        block_get_requests.fetch_add(1, Ordering::Relaxed);
+    }
+    if is_block_put {
         put_requests.fetch_add(1, Ordering::Relaxed);
         if reject_puts.load(Ordering::Acquire) {
             rejected_puts.fetch_add(1, Ordering::Relaxed);
@@ -353,13 +391,6 @@ fn proxy_request(
         }
     }
 
-    let origin_target = if let Some(rest) = target.strip_prefix("http://") {
-        rest.find('/').map_or("/", |position| &rest[position..])
-    } else if let Some(rest) = target.strip_prefix("https://") {
-        rest.find('/').map_or("/", |position| &rest[position..])
-    } else {
-        &target
-    };
     let mut upstream = TcpStream::connect(authority)?;
     upstream.set_read_timeout(Some(Duration::from_secs(5)))?;
     upstream.set_write_timeout(Some(Duration::from_secs(5)))?;
@@ -441,7 +472,7 @@ fn proxy_control(path: &str) -> String {
     String::from_utf8_lossy(&response[body_start..]).into_owned()
 }
 
-fn proxy_stats() -> (usize, usize, usize) {
+fn proxy_stats() -> (usize, usize, usize, usize) {
     let body = proxy_control("stats");
     let mut values = body.split_whitespace().map(|value| {
         value
@@ -451,11 +482,12 @@ fn proxy_stats() -> (usize, usize, usize) {
     let requests = values.next().expect("failure proxy request count");
     let puts = values.next().expect("failure proxy PUT count");
     let rejected_puts = values.next().expect("failure proxy rejected PUT count");
+    let block_gets = values.next().expect("failure proxy block GET count");
     assert!(
         values.next().is_none(),
         "unexpected extra failure proxy stats"
     );
-    (requests, puts, rejected_puts)
+    (requests, puts, rejected_puts, block_gets)
 }
 
 #[test]
@@ -529,10 +561,11 @@ fn failure_phase_one() {
         .config(Config::CacheSize(CACHE_BYTES))
         .config(Config::UploadConcurrency(1))
         .config(Config::HttpTimeout(1))
+        .config(Config::StageWatermark(100))
         .init()
         .expect("initialize block-cache VFS");
     if let Err(error) = vfs.initialize_container(&storage, None) {
-        let (requests, puts, _) = proxy_stats();
+        let (requests, puts, _, _) = proxy_stats();
         panic!(
             "initialize remote CBS container through proxy (requests={}, puts={}): {error:?}",
             requests, puts
@@ -559,7 +592,7 @@ fn failure_phase_one() {
         .expect("attach failure-test database");
     let before = fetch_manifest(&endpoint, &container);
     let objects_before = list_remote_objects(&endpoint, &container);
-    let (_, puts_before, _) = proxy_stats();
+    let (_, puts_before, _, _) = proxy_stats();
     let db = vfs
         .open(format!("/{alias}/streaming.sqlite"))
         .expect("open failure-test database");
@@ -587,11 +620,12 @@ fn failure_phase_one() {
         "initial committed update did not stage any remote blocks: before={objects_before}, \
          after={objects_after_initial}"
     );
-    let (_, puts_after_initial, _) = proxy_stats();
+    let (_, puts_after_initial, _, _) = proxy_stats();
     assert!(
         puts_after_initial > puts_before,
         "initial committed update did not issue a block PUT through the forwarding proxy"
     );
+    assert_cache_file_bound(&cache, "initial staging update");
     assert_eq!(
         before,
         fetch_manifest(&endpoint, &container),
@@ -622,7 +656,7 @@ fn failure_phase_one() {
         }
     }
     let _ = db.execute_batch("ROLLBACK");
-    let (proxy_requests, proxy_puts, rejected_puts) = proxy_stats();
+    let (proxy_requests, proxy_puts, rejected_puts, _) = proxy_stats();
     assert!(
         rejected_puts > 0,
         "failing update did not reach a rejected block PUT (proxy requests={}, PUTs={})",
@@ -648,9 +682,20 @@ fn failure_phase_one() {
     // The failed transaction must not hide or corrupt the previously
     // committed rows, even though the cache now contains an unpublished dirty
     // generation from the rejected PUT.
-    let count: i64 = db
-        .query_row("SELECT count(*) FROM payload", [], |row| row.get(0))
-        .expect("count committed rows after failed PUT");
+    db.execute_batch("PRAGMA shrink_memory")
+        .expect("release SQLite pager cache before recovery reads");
+    let (_, block_puts_before_reads, _, block_gets_before_reads) = proxy_stats();
+    let count_result = db.query_row("SELECT count(*) FROM payload", [], |row| row.get(0));
+    let (_, block_puts_after_count, _, block_gets_after_count) = proxy_stats();
+    assert_eq!(
+        block_puts_before_reads, block_puts_after_count,
+        "counting committed rows must not retry a block PUT after a failed PUT; result={count_result:?}"
+    );
+    assert!(
+        block_gets_after_count > block_gets_before_reads,
+        "counting committed rows after a failed PUT must fetch a committed block from storage"
+    );
+    let count: i64 = count_result.expect("count committed rows after failed PUT");
     assert_eq!(count, ROWS, "failed PUT changed committed row count");
     for id in [0, ROWS / 2, ROWS - 1] {
         let body: String = db
@@ -664,6 +709,12 @@ fn failure_phase_one() {
             "committed row {id} changed after failed PUT"
         );
     }
+    let (_, block_puts_after_reads, _, _) = proxy_stats();
+    assert_eq!(
+        block_puts_before_reads, block_puts_after_reads,
+        "reading committed rows after a failed block PUT must not retry a block PUT"
+    );
+    assert_cache_file_bound(&cache, "recovery reads after failed PUT");
     fs::write(&manifest_path, before).expect("save pre-failure manifest");
     proxy_control("allow-puts");
     drop(db);
@@ -688,6 +739,7 @@ fn failure_phase_two() {
         .config(Config::CacheSize(CACHE_BYTES))
         .config(Config::UploadConcurrency(1))
         .config(Config::HttpTimeout(1))
+        .config(Config::StageWatermark(100))
         .init()
         .expect("initialize block-cache VFS for restart");
     let alias = "streaming_failure";
@@ -720,4 +772,5 @@ fn failure_phase_two() {
             "committed row {id} changed after restart"
         );
     }
+    assert_cache_file_bound(&cache, "recovery reads after restart");
 }
