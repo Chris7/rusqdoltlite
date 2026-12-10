@@ -109,4 +109,17 @@ jobs:
           "C:\msys64\mingw64\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
       - name: Run remote server and progress integration tests
+        id: run-remote-tests
         run: cargo test --target '${{ matrix.target }}' --features '${{ matrix.features }}' --test remote_server --test remote_progress --verbose
+
+      - name: Capture MinGW backtraces after remote test failure
+        if: ${{ failure() && matrix.target == 'x86_64-pc-windows-gnu' && steps.run-remote-tests.outcome == 'failure' }}
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $null = Get-Command gdb.exe -ErrorAction Stop
+          @('set pagination off', 'set print thread-events off', 'run', 'thread apply all bt') |
+            Set-Content -Path remote-ci.gdb -Encoding ascii
+          $env:CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUNNER = 'gdb.exe --batch --return-child-result -x remote-ci.gdb --args'
+          $env:RUST_BACKTRACE = '1'
+          cargo test --target x86_64-pc-windows-gnu --features remote --no-fail-fast --test remote_progress --test remote_server --verbose
