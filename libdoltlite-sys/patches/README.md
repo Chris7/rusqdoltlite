@@ -27,7 +27,41 @@ To update DoltLite:
 matches. A failed build is an upgrade-review signal, not permission to silently
 skip a local change.
 
-## DoltLite master snapshot 2026-12-10
+## Current DoltLite master snapshot 2026-12-10 (`d6f72cc`)
+
+The pristine source is pinned to master merge commit
+`d6f72cc59ed840e213da59010f1b639e19848956`. It merges the `8c68375` snapshot
+with `03e229e`, which adds a zero-allocation metadata commit fast path for
+catalog, workspace, and refs data, plus 4 KiB-aligned zero-tail writes.
+Comparing the two snapshots shows that only `doltlite.c` changed. The public
+header, remote server/client sidecars, and both generated bindings are
+byte-identical. The merge does not change the HTTP reader, client transport,
+or remote-server sidecar sources.
+
+The actual `upgrade_git.sh` run fetched `d6f72cc`, applied patches `0001`-`0013`
+in order, regenerated both bindings, and passed 211 unit tests, 53 doctests (3
+ignored), 2 compile-fail doctests, and 29 remote-server tests. Those results
+validate regeneration and the ordered patch build against `d6f72cc`. The
+detailed runtime and feature probes below were measured against `8c68375` and
+remain attributed to that snapshot.
+
+The redundancy audit found no tracked core or CBS patch superseded by
+`03e229e`. Its working-set fast paths, catalog-cache reuse, sequence-aware
+simple-refs serialization, and 4 KiB zero-tail bound are internal changes.
+Pristine `d6f72cc` still has no CBS upload-lock hooks, no-seed flag, empty-store
+initializer, or no-op-push `/commit`. The simple-refs fast path does not
+initialize an empty store; `tests/blockcachevfs_empty_store.rs` passes 3/3 on
+`d6f72cc` with the patch set. The close-marker hunk also remains necessary:
+`d6f72cc` still appends the optional marker on eligible CBS files, while its
+zero-tail bound only limits padding during commit preparation. The CBS
+upload-lock hooks and other behavior remain distinct; `d6f72cc` leaves the CBS
+and remote sidecar sources unchanged. The directed `d6f72cc` controls also
+passed reopening a 0.38.26 database,
+reading its history, writing a new commit, and reopening the result; the native
+VFS reports `SQLITE_NOTFOUND` for `BCV_FCNTL_FD`; and the CBS Tcl suites passed
+178/178 on both GCS and S3.
+
+## Previous DoltLite master snapshot 2026-12-10 (`8c68375`)
 
 The pristine source is pinned to master commit
 `8c6837530e472b64bf8610381d45c4283d637695`. Runtime checks against that exact

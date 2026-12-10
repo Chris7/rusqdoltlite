@@ -10,7 +10,7 @@ export DOLTLITE_INCLUDE_DIR="$SCRIPT_DIR/doltlite"
 mkdir -p "$TARGET_DIR" "$DOLTLITE_LIB_DIR"
 
 # DoltLite master snapshot pinned on 2026-12-10 so regeneration stays reproducible.
-DOLTLITE_GIT_REF=8c6837530e472b64bf8610381d45c4283d637695
+DOLTLITE_GIT_REF=d6f72cc59ed840e213da59010f1b639e19848956
 
 # Build pristine upstream artifacts from the configured Git ref. RusqDoltLite
 # behavior is maintained separately in patches/ and applied only to Cargo's

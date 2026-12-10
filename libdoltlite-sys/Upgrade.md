@@ -10,27 +10,21 @@ Use `upgrade_git.sh` to fetch the exact upstream Git ref configured by
 remote sources, regenerates bindings, checks the local patch series, and runs
 the same bundled test suites. Commit SHAs and release tags are supported; the
 current vendored source is DoltLite master snapshot
-`8c6837530e472b64bf8610381d45c4283d637695` from 2026-12-10.
+`d6f72cc59ed840e213da59010f1b639e19848956` from 2026-12-10.
 
-The HTTP regression review for this snapshot confirmed that upstream refreshes
-its inactivity deadline after successful reads and accepts valid chunked
-responses with binary payloads, chunk extensions, and trailers. A response
-dripped one byte every 100 ms completed in 0.803 seconds under a 500 ms
-environment timeout.
-A 750 ms stall returned `SQLITE_ERROR` after 0.501 seconds. The Rust API expects
-`SQLITE_IOERR` for this phase. `http_idle_timeout_ms=300` returned
-`SQLITE_CANTOPEN` before reaching the server. Keep the tested per-URL timeout,
-128 MiB response cap, malformed-extension rejection, and transport-diagnostic
-contracts in the local patch series.
+The upstream merge from `8c683753` to `d6f72cc` adds a zero-allocation
+metadata commit fast path for catalog, workspace, and refs data, plus
+4 KiB-aligned zero-tail writes. The generated source comparison shows
+`doltlite.c` is the only vendored file changed from `8c683753`; the
+remote-server/client sidecars, public header, and both bindings match
+byte-for-byte. The merge does not change the HTTP reader, client transport, or
+remote-server sidecar sources. The full upgrader run against `d6f72cc` fetched
+the exact commit, applied patches 0001-0013 in order, regenerated both
+bindings, and passed 211 unit tests, 53 doctests (3 ignored), 2 compile-fail
+doctests, and the remote-server suite (29/29).
 
-The pinned-source feature probes also confirmed that patches 0001-0010 retain
-behavior absent upstream, including remote URL updates, CBS locking and empty
-store initialization, named remote-server VFS selection, no-seed opens, the
-no-op push `/commit`, the 16 MiB HTTP upload batch, HTTP response limits, and
-transfer progress. Patch 0011 carries the Windows remote-server portability
-changes. Patch 0012 skips the optional clean-close marker for CBS-owned files
-after manifest publication. The evidence is recorded in
-[patches/README.md](patches/README.md).
+See the [DoltLite patch ledger](patches/README.md) for patch decisions and
+per-snapshot measurements.
 
 The current master keeps the remote-server implementation in separate internal
 header, server, and HTTP sidecar files. The upgrader vendors those pristine
