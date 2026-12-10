@@ -2297,9 +2297,15 @@ fn read_http_request(stream: &mut TcpStream) -> Vec<u8> {
 }
 
 fn read_http_request_or_eof(stream: &mut TcpStream) -> std::io::Result<Option<Vec<u8>>> {
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    read_http_request_or_eof_from(stream)
+}
+
+fn read_http_request_or_eof_from(
+    stream: &mut impl std::io::Read,
+) -> std::io::Result<Option<Vec<u8>>> {
     let mut request = Vec::new();
     let mut request_end = None;
-    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     while request_end.is_none_or(|end| request.len() < end) {
         let mut buffer = [0_u8; 8192];
         let count = match stream.read(&mut buffer) {
@@ -2315,7 +2321,9 @@ fn read_http_request_or_eof(stream: &mut TcpStream) -> std::io::Result<Option<Ve
                 if request.is_empty()
                     && matches!(
                         error.kind(),
-                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        std::io::ErrorKind::WouldBlock
+                            | std::io::ErrorKind::TimedOut
+                            | std::io::ErrorKind::ConnectionReset
                     ) =>
             {
                 return Ok(None);
@@ -2339,6 +2347,39 @@ fn read_http_request_or_eof(stream: &mut TcpStream) -> std::io::Result<Option<Ve
         }
     }
     Ok(Some(request))
+}
+
+#[test]
+fn proxy_treats_connection_reset_as_eof_only_between_requests() {
+    struct Reset;
+
+    impl std::io::Read for Reset {
+        fn read(&mut self, _buffer: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::ConnectionReset.into())
+        }
+    }
+
+    let complete_request =
+        b"GET /origin.db/refs HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n";
+    let mut complete_then_reset = complete_request.as_slice().chain(Reset);
+    assert_eq!(
+        read_http_request_or_eof_from(&mut complete_then_reset)
+            .expect("read complete proxy request")
+            .as_deref(),
+        Some(complete_request.as_slice())
+    );
+    assert!(
+        read_http_request_or_eof_from(&mut complete_then_reset)
+            .expect("a reset at the request boundary is end-of-requests")
+            .is_none()
+    );
+
+    let incomplete_request =
+        b"POST /origin.db/chunks HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\nab";
+    let mut partial_then_reset = incomplete_request.as_slice().chain(Reset);
+    let error = read_http_request_or_eof_from(&mut partial_then_reset)
+        .expect_err("a reset inside a request body must remain an error");
+    assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
