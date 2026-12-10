@@ -15,7 +15,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
 use std::ptr;
-use std::sync::{Arc, Barrier, OnceLock, mpsc};
+use std::sync::{Arc, Barrier, OnceLock};
 #[cfg(feature = "remote")]
 use std::sync::{
     Mutex,
@@ -281,63 +281,75 @@ fn run_uri_auto_create(backend: &str) {
     let race_prefix = format!("{suffix}/uri/create-race/");
     let race_uri = uri_for_container(backend, &endpoint, &bucket, &race_prefix);
     let start = Arc::new(Barrier::new(3));
-    let (opened_tx, opened_rx) = mpsc::channel();
-    let mut release_senders = Vec::new();
     let writers = ["left", "right"].map(|value| {
         let uri = race_uri.clone();
         let start = Arc::clone(&start);
-        let opened_tx = opened_tx.clone();
-        let (release_tx, release_rx) = mpsc::channel();
-        release_senders.push(release_tx);
-        std::thread::spawn(move || {
+        std::thread::spawn(move || -> rusqlite::Result<(&'static str, Connection)> {
             start.wait();
-            let database = match Connection::open(&uri) {
-                Ok(database) => database,
-                Err(_) => {
-                    let _ = opened_tx.send(false);
-                    return false;
-                }
-            };
-            let _ = opened_tx.send(true);
-            if release_rx.recv_timeout(Duration::from_secs(15)).is_err() {
-                return false;
-            }
-            database
-                .execute_batch("CREATE TABLE race(value TEXT NOT NULL);")
-                .expect("create race table in each local database");
-            database
-                .execute("INSERT INTO race VALUES (?1)", [value])
-                .expect("write independent local race value");
-            let uploaded = database.upload().is_ok();
-            if let Err((database, _error)) = database.close() {
-                drop(database);
-            }
-            uploaded
+            let database = Connection::open(&uri)?;
+            database.execute_batch("CREATE TABLE race(value TEXT NOT NULL);")?;
+            database.execute("INSERT INTO race VALUES (?1)", [value])?;
+            Ok((value, database))
         })
     });
-    drop(opened_tx);
     start.wait();
-    for _ in 0..writers.len() {
-        if opened_rx.recv_timeout(Duration::from_secs(15)).is_err() {
-            break;
-        }
-    }
-    for release in release_senders {
-        let _ = release.send(());
-    }
-    let outcomes = writers.map(|writer| writer.join().expect("join concurrent CBS writer"));
-    assert_eq!(
-        outcomes.into_iter().filter(|uploaded| *uploaded).count(),
-        1,
-        "conditional manifest update must accept one creator and reject the other"
-    );
+    let setup_results = writers.map(|writer| writer.join());
+    let prepared = setup_results.map(|result| {
+        result
+            .expect("race writer setup thread did not panic")
+            .unwrap_or_else(|error| panic!("race writer open or preparation failed: {error}"))
+    });
+
+    const HTTP_PRECONDITION_FAILED: i32 = 412;
+    let upload_start = Arc::new(Barrier::new(3));
+    let uploaders = prepared.map(|(value, database)| {
+        let upload_start = Arc::clone(&upload_start);
+        std::thread::spawn(move || {
+            upload_start.wait();
+            match database.upload() {
+                Ok(()) => {
+                    if let Err((database, error)) = database.close() {
+                        drop(database);
+                        panic!("published race writer close failed: {error}");
+                    }
+                    Some(value)
+                }
+                Err(error)
+                    if error.sqlite_extended_error_code() == Some(HTTP_PRECONDITION_FAILED) =>
+                {
+                    drop(database);
+                    None
+                }
+                Err(error) => panic!(
+                    "unexpected race writer upload error (extended code {:?}): {error}",
+                    error.sqlite_extended_error_code()
+                ),
+            }
+        })
+    });
+    upload_start.wait();
+    let upload_results = uploaders.map(|uploader| uploader.join());
+    let outcomes =
+        upload_results.map(|result| result.expect("concurrent CBS upload thread did not panic"));
+    let published = match outcomes {
+        [Some(winner), None] | [None, Some(winner)] => winner,
+        outcomes => panic!(
+            "conditional manifest update must accept exactly one prepared creator: {outcomes:?}"
+        ),
+    };
 
     let winner = Connection::open_with_flags(&race_uri, no_create_flags())
         .expect("open the winning concurrent database without CREATE");
-    let value: String = winner
-        .query_row("SELECT value FROM race", [], |row| row.get(0))
-        .expect("read the winner's persisted row");
-    assert!(value == "left" || value == "right");
+    let (count, value): (i64, String) = winner
+        .query_row("SELECT count(*), min(value) FROM race", [], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .expect("read the winning creator's persisted row");
+    assert_eq!(count, 1, "only the accepted writer's row should persist");
+    assert_eq!(
+        value, published,
+        "the persisted row must belong to the accepted writer"
+    );
     winner.close().expect("close the winning database");
 
     let small_prefix = format!("{suffix}/uri/create-small/");
