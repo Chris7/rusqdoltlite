@@ -93,9 +93,17 @@ unsafe extern "C" fn counting_vfs_open(
 
 impl CountingVfs {
     fn new() -> Self {
+        static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
+
         let underlying = unsafe { ffi::sqlite3_vfs_find(ptr::null()) };
         assert!(!underlying.is_null(), "DoltLite must provide a default VFS");
-        let name = CString::new("rusqdoltlite-counting-vfs").expect("static VFS name");
+        // SQLite's VFS registry is process-wide, so parallel fixtures need
+        // separate names to keep their callbacks and state isolated.
+        let name = CString::new(format!(
+            "rusqdoltlite-counting-vfs-{}",
+            NEXT_ID.fetch_add(1, Ordering::Relaxed)
+        ))
+        .expect("VFS name has no NUL bytes");
         let state = Box::new(CountingVfsState {
             underlying,
             accesses: AtomicUsize::new(0),
@@ -115,7 +123,7 @@ impl CountingVfs {
     }
 
     fn name(&self) -> &str {
-        self.name.to_str().expect("static VFS name")
+        self.name.to_str().expect("VFS name is UTF-8")
     }
 
     fn accesses(&self) -> usize {

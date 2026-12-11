@@ -233,7 +233,7 @@ jobs:
           run_ignored_test blockcachevfs_emulator google_cleanup_deletes_prefixed_blocks
           run_ignored_test blockcachevfs_emulator google_json_emulator_create_database_rejects_path_separators
           run_ignored_test blockcachevfs_emulator google_json_emulator_public_attach_session_database_scope
-          run_ignored_test blockcachevfs_emulator google_uri_staged_graph_is_private_until_server_publication
+          run_ignored_test blockcachevfs_emulator google_uri_session_handoff_keeps_accepted_graph_private_until_upload
           run_ignored_test blockcachevfs_emulator google_uri_session_refences_after_guard_epoch_changes_between_reads
           run_ignored_test blockcachevfs_emulator google_json_emulator_crc32c_guards_media_integrity
           run_ignored_test blockcachevfs_emulator google_json_emulator_session_server
