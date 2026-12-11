@@ -5194,7 +5194,7 @@ index fc78a58746401fca4f3886d03af37f4efab344da..a7d0f5fed1d9fbab0681169355a36ec1
        }
        if( pCont ){
          bcvfsLeaveState(pFs, pCont);
-@@ -3253,6 +4496,62 @@ static int bcvfsOpenProxy(
+@@ -3253,6 +4496,64 @@ static int bcvfsOpenProxy(
    return rc;
  }
  
@@ -5233,9 +5233,11 @@ index fc78a58746401fca4f3886d03af37f4efab344da..a7d0f5fed1d9fbab0681169355a36ec1
 +}
 +
 +/* SQLite checks these local sidecar names before opening a scoped database.
-+** Report the probes absent; never look up a remote manifest entry. */
++** Report the probes absent; never look up a remote manifest entry. The
++** WebAssembly chunk store also probes its local -gc-replace recovery marker.
++** Session aliases do not store that marker as a remote sibling database. */
 +static int bcvfsSessionSidecarProbe(Container *pCont, const char *zDatabase){
-+  static const char *const azSuffix[] = { "-journal", "-wal" };
++  static const char *const azSuffix[] = { "-journal", "-wal", "-gc-replace" };
 +  const char *zTarget;
 +  int nTarget;
 +  int ii;

@@ -320,7 +320,7 @@ diff --git a/blockcachevfstest.c b/blockcachevfstest.c
            { "cachesize", SQLITE_BCV_CACHESIZE },
            { "nrequest", SQLITE_BCV_NREQUEST },
            { "httptimeout", SQLITE_BCV_HTTPTIMEOUT },
-@@ -1512,13 +1762,4485 @@
+@@ -1512,13 +1762,4544 @@
        }
        break;
      }
@@ -2390,16 +2390,75 @@ diff --git a/blockcachevfstest.c b/blockcachevfstest.c
 +  bAttached = 1;
 +
 +  pSessionVfs = sqlite3_vfs_find(zVfs);
++  {
++    char *zRecoveryPath = sqlite3_mprintf(
++        "/%s/%s-gc-replace",zAlias,zDatabase
++    );
++    char *zNearRecoveryPath = sqlite3_mprintf(
++        "/%s/%s-gc-replace-extra",zAlias,zDatabase
++    );
++    int bExists = 1;
++    SESSION_OVERLAY_REQUIRE(
++        pSessionVfs!=0 && zRecoveryPath!=0 && zNearRecoveryPath!=0,
++        "session recovery-marker probe setup failed"
++    );
++    rc = pSessionVfs->xAccess(
++        pSessionVfs,zRecoveryPath,SQLITE_ACCESS_EXISTS,&bExists
++    );
++    SESSION_OVERLAY_REQUIRE(
++        rc==SQLITE_OK && bExists==0,
++        "session recovery-marker existence probe did not report absent"
++    );
++    bExists = 0;
++    rc = pSessionVfs->xAccess(
++        pSessionVfs,zNearRecoveryPath,SQLITE_ACCESS_EXISTS,&bExists
++    );
++    SESSION_OVERLAY_REQUIRE(
++        rc==SQLITE_AUTH && bExists==0,
++        "session xAccess allowed a similarly named sibling"
++    );
++    sqlite3_free(zRecoveryPath);
++    zRecoveryPath = 0;
++    sqlite3_free(zNearRecoveryPath);
++    zNearRecoveryPath = 0;
++  }
 +  nCount = 0;
 +  SESSION_OVERLAY_REQUIRE(
-+      pSessionVfs!=0
-+       && pSessionVfs->xAccess(
-+           pSessionVfs,"/session-overlay-test/other.db",
-+           SQLITE_ACCESS_EXISTS,&nCount
-+       )==SQLITE_AUTH
++      pSessionVfs->xAccess(
++          pSessionVfs,"/session-overlay-test/other.db",
++          SQLITE_ACCESS_EXISTS,&nCount
++      )==SQLITE_AUTH
 +       && nCount==0,
 +      "session xAccess exposed an unrelated database"
 +  );
++  {
++    char *zRecoveryPath = sqlite3_mprintf(
++        "/%s/%s-gc-replace",zAlias,zDatabase
++    );
++    sqlite3_file *pRecoveryFile = 0;
++    int outFlags = 0;
++    int bOpened;
++    SESSION_OVERLAY_REQUIRE(zRecoveryPath!=0, "recovery-marker path allocation failed");
++    pRecoveryFile = (sqlite3_file*)sqlite3_malloc64(
++        (sqlite3_uint64)pSessionVfs->szOsFile
++    );
++    if( pRecoveryFile==0 ){
++      sqlite3_free(zRecoveryPath);
++      SESSION_OVERLAY_FAIL("recovery-marker file allocation failed");
++    }
++    memset(pRecoveryFile,0,(size_t)pSessionVfs->szOsFile);
++    rc = pSessionVfs->xOpen(
++        pSessionVfs,zRecoveryPath,pRecoveryFile,SQLITE_OPEN_READONLY,&outFlags
++    );
++    bOpened = pRecoveryFile->pMethods!=0;
++    if( bOpened ) (void)pRecoveryFile->pMethods->xClose(pRecoveryFile);
++    sqlite3_free(pRecoveryFile);
++    sqlite3_free(zRecoveryPath);
++    SESSION_OVERLAY_REQUIRE(
++        rc==SQLITE_AUTH && !bOpened,
++        "session xOpen allowed the recovery marker itself"
++    );
++  }
 +  rc = sqlite3_open_v2(
 +      "/session-overlay-test/other.db",&db,SQLITE_OPEN_READWRITE,zVfs
 +  );
