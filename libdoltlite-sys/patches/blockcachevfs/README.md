@@ -300,33 +300,35 @@ request callbacks, response limits, conditional object writes, and one replay
 of the same request after a bearer-authenticated 401/403. A retryable failure
 gets at most one immediate retry because synchronous worker XHR cannot yield
 to a timer. Browser requests use only explicit authorization headers and
-reject same-origin requests by default. The R2 grant patch later in this series
-adds S3 direct writes for browser VFS sessions. Browser callback-requested
+reject same-origin requests by default. Browser callback-requested
 retries for invalid successful responses are queued before the request is freed,
 preserving the same bounded retry lifecycle as native CBS. Browser retries are
 immediate because synchronous worker XHR cannot yield to a timer. Browser
 block-name MD5 and session SHA-256 use RustCrypto wrappers; native CBS continues
 using libcurl and OpenSSL.
 
-`0030-r2-write-grants-and-browser-sigv4.patch` adds S3 to the Emscripten CBS
-build and signs browser requests with the same SigV4 fields and SHA-256 bytes
-as the native implementation. A configured write-grant callback changes S3
-object PUTs into two requests: a conditional JSON grant POST, then the object
-bytes sent directly to the returned HTTPS URL with its exact signed
-`If-Match` or `If-None-Match` condition. The grant response must name the
-same S3 origin and exact encoded object path, and the expected condition must
-match byte for byte. A 401/403 grant response refreshes the endpoint and
-retries once. Logs use fixed labels for these requests and never include their
-signed URLs.
+`0030-s3-read-write-credentials.patch` adds S3 to the Emscripten CBS build and
+signs browser requests with the same SigV4 fields and SHA-256 bytes as the
+native implementation. The normal S3 object PUT path sends bytes directly to
+the configured bucket. It preserves conditional headers in the signature.
+Session block and attempt-marker creates use `If-None-Match: *`; mutable
+session metadata keeps its ETag `If-Match` condition. Existing immutable
+blocks still require a fetch and exact-byte verification after a create
+conflict. This flow uses no per-object GenHub request and no bucket locks.
 
-S3 authentication callbacks refresh the complete temporary credential tuple
-before dispatched requests and after one 401/403 replay. The tuple includes
-the access-key ID, secret, and optional session token. The callback API can
-refresh credentials for read-only URI anchors as well as writable sessions.
-Write-grant callbacks take the initial URL to pin its HTTPS origin, then
-resolve the current signed endpoint for each object write. The callback may
-rotate its signed path but a changed origin is rejected. CBS retains neither
-the returned grant URL nor credentials outside the active VFS/request context.
+S3 sessions can configure separate credential callbacks.
+`.s3_auth_refresh(...)` supplies the read tuple for GET, HEAD, and list
+requests. `.s3_write_auth_refresh(...)` supplies the tuple for object PUTs.
+Each callback receives the storage identity and a request/unauthorized reason.
+The selected role is retained for the one auth retry. When no write callback is
+configured, PUTs fall back to the read callback; with neither callback, the
+URI's static credentials continue to serve both roles. Refreshed credentials
+are held in the individual request context, so a PUT cannot replace the URI's
+read credentials for a later read. Callers may cache one write tuple for the
+logical push and return it for each object request.
+
+Browser requests continue to reject same-origin URLs and use only explicit
+authorization headers. Native CBS continues to use libcurl and OpenSSL.
 
 Google JSON media writes use POST with ifGenerationMatch in the URL and
 X-Goog-Hash: crc32c=... in request headers. Browser reads and writes require
@@ -334,14 +336,3 @@ response access to x-goog-generation and x-goog-hash for CBS generation
 tracking and CRC32C validation. A custom endpoint or emulator must allow the
 app origin, Authorization, Content-Type, and X-Goog-Hash request headers and
 expose those two response headers.
-
-`0031-debug-loopback-grant-url.patch` allows the write-grant callback and
-returned upload URL to use HTTP only for localhost and loopback IPs in debug
-builds, so local test servers can exercise direct writes. Release builds require
-HTTPS.
-
-`0032-browser-write-grant-same-origin.patch` permits only the explicitly marked
-per-object grant POST to use the browser page's origin. All other same-origin
-requests stay blocked. Because browsers can attach same-origin cookies even
-when XHR credentials are disabled, the grant endpoint must authenticate from
-the signed capability and ignore ambient cookies.

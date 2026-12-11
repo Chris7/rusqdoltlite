@@ -36,8 +36,8 @@ use rusqlite::blockcachevfs::{
 };
 #[cfg(feature = "remote")]
 use rusqlite::blockcachevfs::{
-    AuthError, AuthRefreshReason, SessionId, SessionStorageLayout, StorageFailureCause,
-    StorageFailurePhase, UploadProgress,
+    AuthError, AuthRefreshReason, S3Credentials, SessionId, SessionStorageLayout,
+    StorageFailureCause, StorageFailurePhase, UploadProgress,
 };
 use rusqlite::ffi::{self, blockcachevfs as raw_bcv};
 #[cfg(feature = "remote")]
@@ -2764,6 +2764,43 @@ struct BlockGetObservation {
 }
 
 #[cfg(feature = "remote")]
+const S3_READ_SESSION_TOKEN: &str = "uri-read-session-token";
+
+#[cfg(feature = "remote")]
+const S3_WRITE_SESSION_TOKEN: &str = "put-only-session-token";
+
+#[cfg(feature = "remote")]
+const S3_READ_SECRET_ACCESS_KEY: &str = "test";
+
+#[cfg(feature = "remote")]
+const S3_WRITE_SECRET_ACCESS_KEY: &str = "test";
+
+#[cfg(feature = "remote")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum S3CredentialRole {
+    Read,
+    Write,
+    Unknown,
+}
+
+#[cfg(feature = "remote")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum S3BlockRequestMethod {
+    Get,
+    Put,
+}
+
+#[cfg(feature = "remote")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct S3BlockRequestObservation {
+    method: S3BlockRequestMethod,
+    object: String,
+    credential_role: S3CredentialRole,
+    if_none_match: Option<String>,
+    injected_status: Option<u16>,
+}
+
+#[cfg(feature = "remote")]
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct GuardGetObservation {
     path: String,
@@ -2786,6 +2823,7 @@ struct StorageFaultProxy {
     mutating_requests: Arc<AtomicUsize>,
     block_get_observations: Arc<Mutex<Vec<BlockGetObservation>>>,
     block_put_observations: Arc<Mutex<Vec<BlockPutObservation>>>,
+    s3_block_request_observations: Arc<Mutex<Vec<S3BlockRequestObservation>>>,
     guard_get_observations: Arc<Mutex<Vec<GuardGetObservation>>>,
     guard_epoch_transition: Arc<AtomicBool>,
     guard_get_sequence: Arc<AtomicUsize>,
@@ -2826,6 +2864,8 @@ impl StorageFaultProxy {
         let block_get_observations_thread = Arc::clone(&block_get_observations);
         let block_put_observations = Arc::new(Mutex::new(Vec::new()));
         let block_put_observations_thread = Arc::clone(&block_put_observations);
+        let s3_block_request_observations = Arc::new(Mutex::new(Vec::new()));
+        let s3_block_request_observations_thread = Arc::clone(&s3_block_request_observations);
         let guard_get_observations = Arc::new(Mutex::new(Vec::new()));
         let guard_get_observations_thread = Arc::clone(&guard_get_observations);
         let guard_epoch_transition = Arc::new(AtomicBool::new(false));
@@ -2867,6 +2907,7 @@ impl StorageFaultProxy {
                         mutating_requests: &mutating_requests_thread,
                         block_get_observations: &block_get_observations_thread,
                         block_put_observations: &block_put_observations_thread,
+                        s3_block_request_observations: &s3_block_request_observations_thread,
                         guard_get_observations: &guard_get_observations_thread,
                         guard_epoch_transition: &guard_epoch_transition_thread,
                         guard_get_sequence: &guard_get_sequence_thread,
@@ -2898,6 +2939,7 @@ impl StorageFaultProxy {
             mutating_requests,
             block_get_observations,
             block_put_observations,
+            s3_block_request_observations,
             guard_get_observations,
             guard_epoch_transition,
             guard_get_sequence,
@@ -2973,6 +3015,20 @@ impl StorageFaultProxy {
             .lock()
             .expect("lock recorded GCS block PUTs")
             .clone()
+    }
+
+    fn s3_block_request_observations(&self) -> Vec<S3BlockRequestObservation> {
+        self.s3_block_request_observations
+            .lock()
+            .expect("lock recorded S3 block request roles")
+            .clone()
+    }
+
+    fn clear_s3_block_request_observations(&self) {
+        self.s3_block_request_observations
+            .lock()
+            .expect("lock recorded S3 block request roles")
+            .clear();
     }
 
     fn guard_get_observations(&self) -> Vec<GuardGetObservation> {
@@ -3299,6 +3355,7 @@ struct StorageFaultControls<'a> {
     mutating_requests: &'a AtomicUsize,
     block_get_observations: &'a Mutex<Vec<BlockGetObservation>>,
     block_put_observations: &'a Mutex<Vec<BlockPutObservation>>,
+    s3_block_request_observations: &'a Mutex<Vec<S3BlockRequestObservation>>,
     guard_get_observations: &'a Mutex<Vec<GuardGetObservation>>,
     guard_epoch_transition: &'a AtomicBool,
     guard_get_sequence: &'a AtomicUsize,
@@ -3420,6 +3477,36 @@ fn handle_storage_fault_connection(
     } else {
         None
     };
+    let is_signed_s3_request = headers.iter().any(|(name, value)| {
+        name.eq_ignore_ascii_case("x-amz-date")
+            || (name.eq_ignore_ascii_case("authorization")
+                && value.starts_with("AWS4-HMAC-SHA256 "))
+    });
+    if is_signed_s3_request
+        && request_path.contains("/blocks/")
+        && request_path.ends_with(".bcv")
+        && (method.eq_ignore_ascii_case("GET") || method.eq_ignore_ascii_case("PUT"))
+    {
+        let method = if method.eq_ignore_ascii_case("GET") {
+            S3BlockRequestMethod::Get
+        } else {
+            S3BlockRequestMethod::Put
+        };
+        controls
+            .s3_block_request_observations
+            .lock()
+            .expect("lock recorded S3 block request roles")
+            .push(S3BlockRequestObservation {
+                method,
+                object: request_path.clone(),
+                credential_role: s3_credential_role(&headers),
+                if_none_match: headers
+                    .iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case("if-none-match"))
+                    .map(|(_, value)| value.clone()),
+                injected_status,
+            });
+    }
     if request_fault == Some(StorageFaultTarget::BlockGet) {
         controls
             .block_get_observations
@@ -3941,6 +4028,23 @@ fn storage_fault_target(method: &str, path: &str, body: &[u8]) -> Option<Storage
     object_path
         .ends_with(".bcv")
         .then_some(StorageFaultTarget::BlockPut)
+}
+
+#[cfg(feature = "remote")]
+fn s3_credential_role(headers: &[(String, String)]) -> S3CredentialRole {
+    let Some((_, token)) = headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("x-amz-security-token"))
+    else {
+        return S3CredentialRole::Unknown;
+    };
+    if token == S3_READ_SESSION_TOKEN {
+        S3CredentialRole::Read
+    } else if token == S3_WRITE_SESSION_TOKEN {
+        S3CredentialRole::Write
+    } else {
+        S3CredentialRole::Unknown
+    }
 }
 
 #[cfg(feature = "remote")]
@@ -8102,6 +8206,33 @@ fn start_uri_session_server(
 }
 
 #[cfg(feature = "remote")]
+fn start_s3_uri_session_server_with_write_auth(
+    uri: &str,
+    session_id: &str,
+    operation_id: SessionOperationId,
+) -> rusqlite::Result<RemoteServer> {
+    let scope = SessionScope::new("emulator-transfer", "remote.db", "push,read")?;
+    let session = BlockCacheSessionOptions::for_uri(session_id, scope, operation_id)?
+        .s3_write_auth_refresh(|_, _, _, _| {
+            S3Credentials::new(
+                "test",
+                S3_WRITE_SECRET_ACCESS_KEY,
+                Some(S3_WRITE_SESSION_TOKEN.to_owned()),
+            )
+        });
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+        | OpenFlags::SQLITE_OPEN_CREATE
+        | OpenFlags::SQLITE_OPEN_URI
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    RemoteServer::start_with_options(
+        uri,
+        &RemoteServerOptions::new()
+            .database_open_flags(flags)
+            .blockcache_session(session),
+    )
+}
+
+#[cfg(feature = "remote")]
 fn start_uri_session_server_with_upload_concurrency_and_progress<F>(
     uri: &str,
     session_id: &str,
@@ -9137,6 +9268,100 @@ fn google_uri_remote_server_publishes_repeated_pushes() {
 #[ignore = "requires the pinned local S3 emulator container"]
 fn s3_uri_remote_server_publishes_repeated_pushes() {
     run_uri_remote_server_push_workflow("s3");
+}
+
+#[cfg(all(feature = "remote", not(target_arch = "wasm32")))]
+#[test]
+#[ignore = "requires the pinned local S3 emulator container"]
+fn s3_uri_session_separates_put_credentials_and_verifies_create_only_blocks() {
+    let endpoint = std::env::var("BLOCKCACHEVFS_S3_EMULATOR")
+        .unwrap_or_else(|_| "http://127.0.0.1:4566".into());
+    let suffix = unique_suffix();
+    let bucket = format!("rust-s3-write-auth-{suffix}");
+    ensure_s3_bucket(&endpoint, &bucket);
+    let proxy = StorageFaultProxy::start(&endpoint);
+    let prefix = format!("{suffix}/uri/separate-write-auth/");
+    let uri = format!(
+        "s3://{bucket}/{prefix}?vfs=blockcachevfs&region=us-east-1&access_id=test&secret_access_key={}&session_token={}&endpoint={}&database=remote.db",
+        encode_query_value(S3_READ_SECRET_ACCESS_KEY),
+        encode_query_value(S3_READ_SESSION_TOKEN),
+        encode_query_value(&proxy.url),
+    );
+    let session_id = Uuid::new_v4().to_string();
+    let operation_id =
+        SessionOperationId::from_request("POST", "/remote.db/commit", session_id.as_bytes())
+            .expect("derive separate S3 write-auth operation ID");
+    let mut server = start_s3_uri_session_server_with_write_auth(&uri, &session_id, operation_id)
+        .expect("start S3 URI session with PutObject-only credentials");
+    let database = server
+        .database_connection()
+        .expect("S3 URI session exposes its SQLite anchor");
+    configure_uri_session_test_cache_with(database, 64 * 1024 * 1024, 90);
+    database
+        .execute_batch("PRAGMA synchronous=OFF;")
+        .expect("defer S3 session writes until request completion");
+    seed_uri_session_fault_data(database).expect("seed separate S3 write-auth database");
+    stage_session_small_update(database, "OFF").expect("stage separate S3 write-auth update");
+    database
+        .execute_batch("COMMIT")
+        .expect("commit separate S3 write-auth update");
+
+    proxy.clear_s3_block_request_observations();
+    proxy.configure(
+        StorageFaultTarget::BlockPut,
+        StorageFaultAction::CreateThenReject,
+    );
+    proxy.arm();
+    server
+        .complete_request()
+        .expect("accept a block that was created before its conditional retry response");
+    proxy.disarm();
+
+    let observations = proxy.s3_block_request_observations();
+    let block_puts = observations
+        .iter()
+        .filter(|observation| observation.method == S3BlockRequestMethod::Put)
+        .collect::<Vec<_>>();
+    assert!(
+        !block_puts.is_empty(),
+        "checkpoint should PUT S3 block objects"
+    );
+    assert!(
+        block_puts.iter().all(|observation| {
+            observation.credential_role == S3CredentialRole::Write
+                && observation.if_none_match.as_deref() == Some("*")
+        }),
+        "block PUTs should use the distinct write tuple and create-only condition: {observations:?}"
+    );
+    assert_eq!(
+        proxy.faulted(),
+        1,
+        "proxy should synthesize one 412 response"
+    );
+    let rejected_put_index = observations
+        .iter()
+        .position(|observation| {
+            observation.method == S3BlockRequestMethod::Put
+                && observation.injected_status == Some(412)
+        })
+        .expect("proxy should pre-create one block and return 412");
+    let rejected_put = &observations[rejected_put_index];
+    assert!(
+        observations
+            .iter()
+            .skip(rejected_put_index + 1)
+            .any(|observation| {
+                observation.method == S3BlockRequestMethod::Get
+                    && observation.object == rejected_put.object
+                    && observation.credential_role == S3CredentialRole::Read
+            }),
+        "the existing block should be verified with the URI read tuple: {observations:?}"
+    );
+
+    server
+        .upload()
+        .expect("publish the accepted S3 session checkpoint");
+    server.close().expect("close the S3 URI session");
 }
 
 #[cfg(all(feature = "remote", not(target_arch = "wasm32")))]

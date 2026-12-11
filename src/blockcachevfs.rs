@@ -345,6 +345,16 @@ pub(crate) type S3AuthRefreshCallback = dyn Fn(&str, &str, &str, AuthRefreshReas
     + 'static;
 
 #[cfg(feature = "remote")]
+fn encode_s3_auth_refresh(callback: Arc<S3AuthRefreshCallback>) -> Arc<AuthRefreshCallback> {
+    Arc::new(
+        move |storage: &str, account: &str, container: &str, reason| {
+            callback(storage, account, container, reason)
+                .map(|credentials| credentials.encode_for_cbs())
+        },
+    )
+}
+
+#[cfg(feature = "remote")]
 #[derive(Clone)]
 pub(crate) struct S3AuthRefreshOption(Arc<S3AuthRefreshCallback>);
 
@@ -364,126 +374,6 @@ impl fmt::Debug for S3AuthRefreshOption {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("S3AuthRefreshOption([configured])")
     }
-}
-
-#[cfg(feature = "remote")]
-pub(crate) type WriteGrantUrlCallback =
-    dyn Fn() -> std::result::Result<String, AuthError> + Send + Sync + 'static;
-
-#[cfg(feature = "remote")]
-#[derive(Clone)]
-pub(crate) struct WriteGrantUrlState {
-    callback: Arc<WriteGrantUrlCallback>,
-    origin: Arc<Mutex<Option<String>>>,
-}
-
-#[cfg(feature = "remote")]
-impl WriteGrantUrlState {
-    fn new(
-        initial_url: &str,
-        callback: Arc<WriteGrantUrlCallback>,
-    ) -> std::result::Result<Self, AuthError> {
-        let origin = write_grant_origin(initial_url).ok_or_else(|| {
-            AuthError("write grant endpoint must use HTTPS or debug-only loopback HTTP".into())
-        })?;
-        Ok(Self {
-            callback,
-            origin: Arc::new(Mutex::new(Some(origin))),
-        })
-    }
-
-    fn current_url(&self) -> std::result::Result<String, AuthError> {
-        let url = (self.callback)()?;
-        let origin = write_grant_origin(&url).ok_or_else(|| {
-            AuthError("write grant endpoint must use HTTPS or debug-only loopback HTTP".into())
-        })?;
-        let mut configured_origin = self
-            .origin
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match configured_origin.as_deref() {
-            Some(configured_origin) if configured_origin != origin => Err(AuthError(
-                "write grant endpoint origin changed during the session".into(),
-            )),
-            Some(_) => Ok(url),
-            None => {
-                *configured_origin = Some(origin);
-                Ok(url)
-            }
-        }
-    }
-}
-
-#[cfg(feature = "remote")]
-fn write_grant_origin(url: &str) -> Option<String> {
-    let (scheme, remainder) = if let Some(remainder) = url.strip_prefix("https://") {
-        ("https", remainder)
-    } else if cfg!(debug_assertions) {
-        ("http", url.strip_prefix("http://")?)
-    } else {
-        return None;
-    };
-    if remainder.contains('#')
-        || remainder
-            .bytes()
-            .any(|byte| byte.is_ascii_control() || byte.is_ascii_whitespace())
-    {
-        return None;
-    }
-    let authority = remainder.split(['/', '?', '#']).next()?;
-    let host = grant_endpoint_host(authority)?;
-    if scheme == "http" && !is_loopback_host(host) {
-        return None;
-    }
-    Some(format!("{}://{}", scheme, authority.to_ascii_lowercase()))
-}
-
-#[cfg(feature = "remote")]
-fn grant_endpoint_host(authority: &str) -> Option<&str> {
-    if authority.is_empty()
-        || authority.contains('@')
-        || authority
-            .bytes()
-            .any(|byte| byte.is_ascii_control() || byte.is_ascii_whitespace())
-    {
-        return None;
-    }
-    if let Some(bracketed) = authority.strip_prefix('[') {
-        let (host, suffix) = bracketed.split_once(']')?;
-        host.parse::<std::net::Ipv6Addr>().ok()?;
-        if !suffix.is_empty() {
-            valid_grant_endpoint_port(suffix.strip_prefix(':')?)?;
-        }
-        return Some(host);
-    }
-    let host = match authority.rsplit_once(':') {
-        Some((host, port)) if !host.contains(':') => {
-            valid_grant_endpoint_port(port)?;
-            host
-        }
-        Some(_) => return None,
-        None => authority,
-    };
-    (!host.is_empty()).then_some(host)
-}
-
-#[cfg(feature = "remote")]
-fn valid_grant_endpoint_port(port: &str) -> Option<()> {
-    if port.is_empty()
-        || !port.bytes().all(|byte| byte.is_ascii_digit())
-        || port.parse::<u16>().ok().filter(|port| *port != 0).is_none()
-    {
-        return None;
-    }
-    Some(())
-}
-
-#[cfg(feature = "remote")]
-fn is_loopback_host(host: &str) -> bool {
-    host.eq_ignore_ascii_case("localhost")
-        || host
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|address| address.is_loopback())
 }
 
 /// Encode temporary S3 credentials for the CBS authentication callback.
@@ -1331,7 +1221,7 @@ pub struct Builder {
     #[cfg(feature = "remote")]
     auth_refresh: Option<Box<AuthRefreshCallback>>,
     #[cfg(feature = "remote")]
-    write_grant_url: Option<WriteGrantUrlState>,
+    s3_write_auth_refresh: Option<Box<AuthRefreshCallback>>,
     #[cfg(feature = "remote")]
     upload_progress: Option<Arc<UploadProgressCallback>>,
     #[cfg(feature = "remote")]
@@ -1344,7 +1234,7 @@ struct AuthState {
     #[cfg(feature = "remote")]
     refresh_callback: Option<Box<AuthRefreshCallback>>,
     #[cfg(feature = "remote")]
-    write_grant_url: Option<WriteGrantUrlState>,
+    s3_write_refresh_callback: Option<Box<AuthRefreshCallback>>,
     #[cfg(feature = "remote")]
     upload_progress: Option<UploadProgressState>,
     #[cfg(feature = "remote")]
@@ -1361,7 +1251,7 @@ impl Builder {
             #[cfg(feature = "remote")]
             auth_refresh: None,
             #[cfg(feature = "remote")]
-            write_grant_url: None,
+            s3_write_auth_refresh: None,
             #[cfg(feature = "remote")]
             upload_progress: None,
             #[cfg(feature = "remote")]
@@ -1405,8 +1295,14 @@ impl Builder {
     }
 
     #[cfg(feature = "remote")]
-    pub(crate) fn write_grant_url_callback(mut self, callback: WriteGrantUrlState) -> Self {
-        self.write_grant_url = Some(callback);
+    pub(crate) fn s3_write_auth_refresh_callback<F>(mut self, callback: F) -> Self
+    where
+        F: Fn(&str, &str, &str, AuthRefreshReason) -> std::result::Result<String, AuthError>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.s3_write_auth_refresh = Some(Box::new(callback));
         self
     }
 
@@ -1501,7 +1397,7 @@ impl Builder {
             #[cfg(feature = "remote")]
             refresh_callback: self.auth_refresh,
             #[cfg(feature = "remote")]
-            write_grant_url: self.write_grant_url,
+            s3_write_refresh_callback: self.s3_write_auth_refresh,
             #[cfg(feature = "remote")]
             upload_progress: self.upload_progress.map(|callback| UploadProgressState {
                 callback,
@@ -1530,13 +1426,13 @@ impl Builder {
             }
         }
         #[cfg(feature = "remote")]
-        if auth.write_grant_url.is_some() {
+        if auth.s3_write_refresh_callback.is_some() {
             let auth_ptr = (&mut *auth) as *mut AuthState as *mut c_void;
             let rc = unsafe {
-                raw::sqlite3_bcvfs_write_grant_callback(
+                raw::sqlite3_bcvfs_s3_write_auth_refresh_callback(
                     fs,
                     auth_ptr,
-                    Some(write_grant_url_trampoline),
+                    Some(s3_write_auth_refresh_trampoline),
                 )
             };
             if let Err(error) = check(rc) {
@@ -2307,7 +2203,7 @@ pub(crate) struct UriSessionContext {
     #[cfg(feature = "remote")]
     pub(crate) s3_auth_refresh: Option<Arc<S3AuthRefreshCallback>>,
     #[cfg(feature = "remote")]
-    pub(crate) write_grant_url: Option<WriteGrantUrlState>,
+    pub(crate) s3_write_auth_refresh: Option<Arc<S3AuthRefreshCallback>>,
     #[cfg(feature = "remote")]
     pub(crate) upload_progress: Option<Arc<UploadProgressCallback>>,
     #[cfg(feature = "remote")]
@@ -2468,7 +2364,7 @@ pub struct BlockCacheSessionOptions {
     operation_id: SessionOperationId,
     auth_refresh: Option<Arc<AuthRefreshCallback>>,
     s3_auth_refresh: Option<Arc<S3AuthRefreshCallback>>,
-    write_grant_url: Option<WriteGrantUrlState>,
+    s3_write_auth_refresh: Option<Arc<S3AuthRefreshCallback>>,
     upload_progress: Option<Arc<UploadProgressCallback>>,
     pub(crate) upload_concurrency: Option<u32>,
 }
@@ -2503,8 +2399,8 @@ impl fmt::Debug for BlockCacheSessionOptions {
                 &self.s3_auth_refresh.is_some(),
             )
             .field(
-                "write_grant_callback_configured",
-                &self.write_grant_url.is_some(),
+                "s3_write_auth_callback_configured",
+                &self.s3_write_auth_refresh.is_some(),
             )
             .field(
                 "upload_progress_callback_configured",
@@ -2550,7 +2446,7 @@ impl BlockCacheSessionOptions {
             operation_id,
             auth_refresh: None,
             s3_auth_refresh: None,
-            write_grant_url: None,
+            s3_write_auth_refresh: None,
             upload_progress: None,
             upload_concurrency: None,
         })
@@ -2584,7 +2480,7 @@ impl BlockCacheSessionOptions {
             operation_id,
             auth_refresh: None,
             s3_auth_refresh: None,
-            write_grant_url: None,
+            s3_write_auth_refresh: None,
             upload_progress: None,
             upload_concurrency: None,
         })
@@ -2667,32 +2563,24 @@ impl BlockCacheSessionOptions {
         self
     }
 
-    /// Supply the initial and current per-object write-grant endpoint for this session.
+    /// Supply rotating temporary S3 credentials for object PUT operations in
+    /// this URI-owned session.
     ///
-    /// The initial URL pins the endpoint origin. The callback is called for
-    /// each object PUT, allowing its signed path to rotate while rejecting an
-    /// origin change. The returned URL and object bytes are never retained by
-    /// this API after the corresponding grant request completes.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error unless the initial URL is an absolute HTTPS URL with
-    /// no user information or fragment. Debug builds also accept HTTP for
-    /// `localhost`, `127.0.0.0/8`, and `::1` to support local test servers.
+    /// The callback runs before S3 object PUT requests and again after an
+    /// authorization failure. Its credentials are used only for writes. Reads
+    /// continue to use [`Self::s3_auth_refresh`] when configured, or the S3
+    /// credentials from the URI otherwise. This method is supported only for
+    /// [`Self::for_uri`] with an S3 URI.
     #[must_use]
-    pub fn write_grant_url_callback<F>(
-        mut self,
-        initial_url: impl AsRef<str>,
-        callback: F,
-    ) -> std::result::Result<Self, AuthError>
+    pub fn s3_write_auth_refresh<F>(mut self, callback: F) -> Self
     where
-        F: Fn() -> std::result::Result<String, AuthError> + Send + Sync + 'static,
+        F: Fn(&str, &str, &str, AuthRefreshReason) -> std::result::Result<S3Credentials, AuthError>
+            + Send
+            + Sync
+            + 'static,
     {
-        self.write_grant_url = Some(WriteGrantUrlState::new(
-            initial_url.as_ref(),
-            Arc::new(callback),
-        )?);
-        Ok(self)
+        self.s3_write_auth_refresh = Some(Arc::new(callback));
+        self
     }
 
     /// Report cumulative, complete-block upload progress for this URI-owned VFS.
@@ -2783,11 +2671,11 @@ impl BlockCacheSessionOptions {
     pub(crate) fn attach(&self) -> Result<SessionAttachment> {
         if self.auth_refresh.is_some()
             || self.s3_auth_refresh.is_some()
-            || self.write_grant_url.is_some()
+            || self.s3_write_auth_refresh.is_some()
         {
             return Err(session_error(
                 ffi::SQLITE_MISUSE,
-                "cloud credential and write-grant callbacks require a session-owned cloud URI",
+                "cloud credential callbacks require a session-owned cloud URI",
             ));
         }
         if self.upload_progress.is_some() {
@@ -2833,7 +2721,7 @@ impl BlockCacheSessionOptions {
             upload_concurrency: self.upload_concurrency,
             auth_refresh: self.auth_refresh.as_ref().map(Arc::clone),
             s3_auth_refresh: self.s3_auth_refresh.as_ref().map(Arc::clone),
-            write_grant_url: self.write_grant_url.clone(),
+            s3_write_auth_refresh: self.s3_write_auth_refresh.as_ref().map(Arc::clone),
             upload_progress: self.upload_progress.as_ref().map(Arc::clone),
             storage_failure,
         }
@@ -3241,18 +3129,19 @@ fn open_connection_uri_inner(
         .and_then(|session| session.s3_auth_refresh.as_ref().map(Arc::clone))
         .or(callbacks.s3_auth_refresh);
     #[cfg(feature = "remote")]
-    let write_grant_url = session
+    let s3_write_auth_refresh = session
         .as_ref()
-        .and_then(|session| session.write_grant_url.clone());
+        .and_then(|session| session.s3_write_auth_refresh.as_ref().map(Arc::clone));
     #[cfg(feature = "remote")]
-    let auth_refresh: Option<Arc<AuthRefreshCallback>> = match &uri.storage {
+    let (auth_refresh, s3_write_auth_refresh): (
+        Option<Arc<AuthRefreshCallback>>,
+        Option<Arc<AuthRefreshCallback>>,
+    ) = match &uri.storage {
         CloudStorageUri::Google { .. } => {
-            if s3_auth_refresh.is_some() || write_grant_url.is_some() {
-                return Err(cbs_uri_error(
-                    "S3 credentials and write grants require an S3 URI",
-                ));
+            if s3_auth_refresh.is_some() || s3_write_auth_refresh.is_some() {
+                return Err(cbs_uri_error("S3 credential callbacks require an S3 URI"));
             }
-            google_auth_refresh
+            (google_auth_refresh, None)
         }
         CloudStorageUri::S3 { .. } => {
             if google_auth_refresh.is_some() {
@@ -3260,14 +3149,10 @@ fn open_connection_uri_inner(
                     "string credential refresh callbacks require a GCS URI",
                 ));
             }
-            s3_auth_refresh.map(|callback| {
-                Arc::new(
-                    move |storage: &str, account: &str, container: &str, reason| {
-                        callback(storage, account, container, reason)
-                            .map(|credentials| credentials.encode_for_cbs())
-                    },
-                ) as Arc<AuthRefreshCallback>
-            })
+            (
+                s3_auth_refresh.map(encode_s3_auth_refresh),
+                s3_write_auth_refresh.map(encode_s3_auth_refresh),
+            )
         }
     };
     #[cfg(feature = "remote")]
@@ -3310,8 +3195,11 @@ fn open_connection_uri_inner(
         });
     }
     #[cfg(feature = "remote")]
-    if let Some(callback) = write_grant_url {
-        builder = builder.write_grant_url_callback(callback);
+    if let Some(callback) = s3_write_auth_refresh {
+        builder =
+            builder.s3_write_auth_refresh_callback(move |storage, account, container, reason| {
+                callback(storage, account, container, reason)
+            });
     }
     #[cfg(feature = "remote")]
     if let Some(callback) = upload_progress {
@@ -4323,6 +4211,31 @@ unsafe extern "C" fn auth_refresh_trampoline(
     reason: c_int,
     out: *mut *mut c_char,
 ) -> c_int {
+    auth_refresh_trampoline_impl(ctx, storage, account, container, reason, out, false)
+}
+
+#[cfg(feature = "remote")]
+unsafe extern "C" fn s3_write_auth_refresh_trampoline(
+    ctx: *mut c_void,
+    storage: *const c_char,
+    account: *const c_char,
+    container: *const c_char,
+    reason: c_int,
+    out: *mut *mut c_char,
+) -> c_int {
+    auth_refresh_trampoline_impl(ctx, storage, account, container, reason, out, true)
+}
+
+#[cfg(feature = "remote")]
+fn auth_refresh_trampoline_impl(
+    ctx: *mut c_void,
+    storage: *const c_char,
+    account: *const c_char,
+    container: *const c_char,
+    reason: c_int,
+    out: *mut *mut c_char,
+    for_s3_write: bool,
+) -> c_int {
     if out.is_null() || ctx.is_null() {
         return crate::ffi::SQLITE_IOERR_AUTH;
     }
@@ -4337,7 +4250,11 @@ unsafe extern "C" fn auth_refresh_trampoline(
     };
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let state = unsafe { &*(ctx as *const AuthState) };
-        let callback = state.refresh_callback.as_ref()?;
+        let callback = if for_s3_write {
+            state.s3_write_refresh_callback.as_ref()
+        } else {
+            state.refresh_callback.as_ref()
+        }?;
         let storage = unsafe { CStr::from_ptr(storage) }.to_str().ok()?;
         let account = unsafe { CStr::from_ptr(account) }.to_str().ok()?;
         let container = unsafe { CStr::from_ptr(container) }.to_str().ok()?;
@@ -4349,7 +4266,14 @@ unsafe extern "C" fn auth_refresh_trampoline(
     let storage_name = unsafe { CStr::from_ptr(storage) }
         .to_str()
         .unwrap_or_default();
-    if !valid_refresh_value(storage_name, &token) {
+    if (for_s3_write
+        && !storage_name
+            .split('?')
+            .next()
+            .unwrap_or_default()
+            .eq_ignore_ascii_case("s3"))
+        || !valid_refresh_value(storage_name, &token)
+    {
         return crate::ffi::SQLITE_IOERR_AUTH;
     }
     let Some(length) = token
@@ -4367,41 +4291,6 @@ unsafe extern "C" fn auth_refresh_trampoline(
         ptr::copy_nonoverlapping(token.as_ptr(), token_ptr, token.len());
         *token_ptr.add(token.len()) = 0;
         *out = token_ptr.cast();
-    }
-    crate::ffi::SQLITE_OK
-}
-
-#[cfg(feature = "remote")]
-unsafe extern "C" fn write_grant_url_trampoline(ctx: *mut c_void, out: *mut *mut c_char) -> c_int {
-    if out.is_null() || ctx.is_null() {
-        return crate::ffi::SQLITE_IOERR_AUTH;
-    }
-    unsafe { *out = ptr::null_mut() };
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let state = unsafe { &*(ctx as *const AuthState) };
-        state.write_grant_url.as_ref()?.current_url().ok()
-    }));
-    let Some(Some(url)) = result.ok() else {
-        return crate::ffi::SQLITE_IOERR_AUTH;
-    };
-    if url.len() > 8192 || write_grant_origin(&url).is_none() {
-        return crate::ffi::SQLITE_IOERR_AUTH;
-    }
-    let Some(length) = url
-        .len()
-        .checked_add(1)
-        .and_then(|value| c_int::try_from(value).ok())
-    else {
-        return crate::ffi::SQLITE_TOOBIG;
-    };
-    let url_ptr = unsafe { crate::ffi::sqlite3_malloc(length) }.cast::<u8>();
-    if url_ptr.is_null() {
-        return crate::ffi::SQLITE_NOMEM;
-    }
-    unsafe {
-        ptr::copy_nonoverlapping(url.as_ptr(), url_ptr, url.len());
-        *url_ptr.add(url.len()) = 0;
-        *out = url_ptr.cast();
     }
     crate::ffi::SQLITE_OK
 }
@@ -4742,98 +4631,6 @@ mod tests {
             "google?endpoint=http://127.0.0.1:4443/",
             "bad\ntoken"
         ));
-    }
-
-    #[cfg(feature = "remote")]
-    #[test]
-    fn write_grant_callback_rotates_path_but_pins_initial_https_origin() {
-        let current_url = Arc::new(Mutex::new(
-            "https://objects.example/grant/v1?token=initial".to_owned(),
-        ));
-        let callback_url = Arc::clone(&current_url);
-        let state = WriteGrantUrlState::new(
-            "https://objects.example/grant/v1?token=initial",
-            Arc::new(move || {
-                Ok(callback_url
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .clone())
-            }),
-        )
-        .expect("valid initial grant URL");
-
-        assert_eq!(
-            state.current_url().expect("initial URL is returned"),
-            "https://objects.example/grant/v1?token=initial"
-        );
-        *current_url
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            "https://objects.example/grant/v2?token=rotated".to_owned();
-        assert_eq!(
-            state
-                .current_url()
-                .expect("rotated URL has the same origin"),
-            "https://objects.example/grant/v2?token=rotated"
-        );
-        *current_url
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            "https://other.example/grant/v3?token=changed-origin".to_owned();
-        assert!(state.current_url().is_err());
-
-        for invalid in [
-            "http://objects.example/grant",
-            "https:///grant",
-            "https://user@objects.example/grant",
-            "https://objects.example/grant#fragment",
-        ] {
-            assert!(WriteGrantUrlState::new(invalid, Arc::new(|| Ok(invalid.to_owned()))).is_err());
-        }
-    }
-
-    #[cfg(feature = "remote")]
-    #[test]
-    fn write_grant_http_is_limited_to_debug_loopback_origins() {
-        for initial_url in [
-            "http://localhost:8080/grant",
-            "http://127.0.0.1:8080/grant",
-            "http://127.255.254.9:8080/grant",
-            "http://[::1]:8080/grant",
-        ] {
-            let current_url = initial_url.to_owned();
-            let callback_url = current_url.clone();
-            let state =
-                WriteGrantUrlState::new(&current_url, Arc::new(move || Ok(callback_url.clone())));
-            if cfg!(debug_assertions) {
-                assert_eq!(
-                    state
-                        .expect("should accept HTTP loopback grant URL in debug builds")
-                        .current_url()
-                        .expect("should return HTTP loopback grant URL in debug builds"),
-                    initial_url
-                );
-            } else {
-                assert!(
-                    state.is_err(),
-                    "accepted HTTP loopback grant URL in release build: {initial_url}"
-                );
-            }
-        }
-
-        for invalid_url in [
-            "http://objects.example/grant",
-            "http://192.168.1.2:8080/grant",
-            "http://127.0.0.1.evil:8080/grant",
-            "http://127.0.0.1:invalid/grant",
-            "http://127.0.0.1@objects.example/grant",
-        ] {
-            assert!(
-                WriteGrantUrlState::new(invalid_url, Arc::new(|| Ok(invalid_url.to_owned())))
-                    .is_err(),
-                "accepted non-loopback or malformed HTTP grant URL {invalid_url}"
-            );
-        }
     }
 
     #[test]

@@ -97,9 +97,7 @@ git -C "$tmp/src" apply \
   "$repo_root/libdoltlite-sys/patches/blockcachevfs/0027-browser-http-xhr.patch" \
   "$repo_root/libdoltlite-sys/patches/blockcachevfs/0028-local-writes-only.patch" \
   "$repo_root/libdoltlite-sys/patches/blockcachevfs/0029-signed-local-client-count.patch" \
-  "$repo_root/libdoltlite-sys/patches/blockcachevfs/0030-r2-write-grants-and-browser-sigv4.patch" \
-  "$repo_root/libdoltlite-sys/patches/blockcachevfs/0031-debug-loopback-grant-url.patch" \
-  "$repo_root/libdoltlite-sys/patches/blockcachevfs/0032-browser-write-grant-same-origin.patch" \
+  "$repo_root/libdoltlite-sys/patches/blockcachevfs/0030-s3-read-write-credentials.patch" \
   "$repo_root/libdoltlite-sys/patches/blockcachevfs-tests/0014-streaming-and-serverless-tests.patch" \
   "$repo_root/libdoltlite-sys/patches/blockcachevfs-tests/0015-wal-mode-fixtures.patch" \
   "$repo_root/libdoltlite-sys/patches/blockcachevfs-tests/0016-local-cow-logical-file-size.patch"

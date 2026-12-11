@@ -70,9 +70,15 @@ pub mod blockcachevfs {
         pz_auth_token: *mut *mut c_char,
     ) -> c_int;
 
-    /// Per-object write-grant endpoint callback used by scoped S3 uploads.
-    pub type sqlite3_bcvfs_write_grant_callback =
-        unsafe extern "C" fn(*mut c_void, *mut *mut c_char) -> c_int;
+    /// Request-boundary S3 credential callback used for object PUT operations.
+    pub type sqlite3_bcvfs_s3_write_auth_refresh_callback = unsafe extern "C" fn(
+        p_ctx: *mut c_void,
+        z_storage: *const c_char,
+        z_account: *const c_char,
+        z_container: *const c_char,
+        reason: c_int,
+        pz_auth_token: *mut *mut c_char,
+    ) -> c_int;
 
     /// Upload progress event with block and full-block-byte counts.
     pub type sqlite3_bcvfs_upload_progress_callback =
@@ -146,10 +152,10 @@ pub mod blockcachevfs {
             auth_ctx: *mut c_void,
             auth: Option<sqlite3_bcvfs_auth_refresh_callback>,
         ) -> c_int;
-        pub fn sqlite3_bcvfs_write_grant_callback(
+        pub fn sqlite3_bcvfs_s3_write_auth_refresh_callback(
             fs: *mut sqlite3_bcvfs,
-            grant_ctx: *mut c_void,
-            grant: Option<sqlite3_bcvfs_write_grant_callback>,
+            auth_ctx: *mut c_void,
+            auth: Option<sqlite3_bcvfs_s3_write_auth_refresh_callback>,
         ) -> c_int;
         pub fn sqlite3_bcvfs_upload_progress_callback(
             fs: *mut sqlite3_bcvfs,

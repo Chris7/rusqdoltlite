@@ -319,7 +319,6 @@ mod browser_dispatch_tests {
             cause_kind: *mut c_int,
         ) -> c_int;
         fn bcv_browser_test_retry_attempt_count(http_status: c_int) -> c_int;
-        fn bcv_browser_test_same_origin_grant_gate(is_post: c_int, mark_as_grant: c_int) -> c_int;
         fn bcv_browser_test_callback_requested_retry(
             callback_calls: *mut c_int,
             retry_queued: *mut c_int,
@@ -393,15 +392,6 @@ mod browser_dispatch_tests {
         assert_eq!(auth_reason, 1);
         assert_eq!(result_code, crate::SQLITE_IOERR_AUTH);
         assert_eq!(cause_kind, 0, "auth callback failures are SQLite errors");
-    }
-
-    #[test]
-    fn only_marked_grant_posts_can_use_same_origin_transport() {
-        // SAFETY: These calls allocate no state and return the browser gate's
-        // decision for the supplied request method and marker.
-        assert_eq!(unsafe { bcv_browser_test_same_origin_grant_gate(1, 1) }, 1);
-        assert_eq!(unsafe { bcv_browser_test_same_origin_grant_gate(1, 0) }, 0);
-        assert_eq!(unsafe { bcv_browser_test_same_origin_grant_gate(0, 1) }, 0);
     }
 
     #[test]
