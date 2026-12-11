@@ -2372,27 +2372,27 @@ fn read_http_request(stream: &mut TcpStream) -> Vec<u8> {
 
 fn read_http_request_or_eof(stream: &mut TcpStream) -> std::io::Result<Option<Vec<u8>>> {
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-    read_http_request_or_eof_from(stream)
+    read_http_message_or_eof_from(stream)
 }
 
-fn read_http_request_or_eof_from(
+fn read_http_message_or_eof_from(
     stream: &mut impl std::io::Read,
 ) -> std::io::Result<Option<Vec<u8>>> {
-    let mut request = Vec::new();
-    let mut request_end = None;
-    while request_end.is_none_or(|end| request.len() < end) {
+    let mut message = Vec::new();
+    let mut message_end = None;
+    while message_end.is_none_or(|end| message.len() < end) {
         let mut buffer = [0_u8; 8192];
         let count = match stream.read(&mut buffer) {
-            Ok(0) if request.is_empty() => return Ok(None),
+            Ok(0) if message.is_empty() => return Ok(None),
             Ok(0) => {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::UnexpectedEof,
-                    "client closed an incomplete proxy request",
+                    "peer closed an incomplete proxy HTTP message",
                 ));
             }
             Ok(count) => count,
             Err(error)
-                if request.is_empty()
+                if message.is_empty()
                     && matches!(
                         error.kind(),
                         std::io::ErrorKind::WouldBlock
@@ -2404,10 +2404,10 @@ fn read_http_request_or_eof_from(
             }
             Err(error) => return Err(error),
         };
-        request.extend_from_slice(&buffer[..count]);
-        if request_end.is_none() {
-            if let Some(header_end) = request.windows(4).position(|window| window == b"\r\n\r\n") {
-                let headers = String::from_utf8_lossy(&request[..header_end]);
+        message.extend_from_slice(&buffer[..count]);
+        if message_end.is_none() {
+            if let Some(header_end) = message.windows(4).position(|window| window == b"\r\n\r\n") {
+                let headers = String::from_utf8_lossy(&message[..header_end]);
                 let content_length = headers
                     .lines()
                     .filter_map(|line| line.split_once(':'))
@@ -2416,15 +2416,15 @@ fn read_http_request_or_eof_from(
                             .then(|| value.trim().parse::<usize>().expect("content length"))
                     })
                     .unwrap_or(0);
-                request_end = Some(header_end + 4 + content_length);
+                message_end = Some(header_end + 4 + content_length);
             }
         }
     }
-    Ok(Some(request))
+    Ok(Some(message))
 }
 
 #[test]
-fn proxy_treats_connection_reset_as_eof_only_between_requests() {
+fn proxy_treats_connection_reset_as_eof_only_between_messages() {
     struct Reset;
 
     impl std::io::Read for Reset {
@@ -2433,27 +2433,34 @@ fn proxy_treats_connection_reset_as_eof_only_between_requests() {
         }
     }
 
-    let complete_request =
-        b"GET /origin.db/refs HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n";
-    let mut complete_then_reset = complete_request.as_slice().chain(Reset);
-    assert_eq!(
-        read_http_request_or_eof_from(&mut complete_then_reset)
-            .expect("read complete proxy request")
-            .as_deref(),
-        Some(complete_request.as_slice())
-    );
-    assert!(
-        read_http_request_or_eof_from(&mut complete_then_reset)
-            .expect("a reset at the request boundary is end-of-requests")
-            .is_none()
-    );
+    for complete_message in [
+        b"GET /origin.db/refs HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n".as_slice(),
+        b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nabcd".as_slice(),
+    ] {
+        let mut complete_then_reset = complete_message.chain(Reset);
+        assert_eq!(
+            read_http_message_or_eof_from(&mut complete_then_reset)
+                .expect("read complete proxy HTTP message")
+                .as_deref(),
+            Some(complete_message)
+        );
+        assert!(
+            read_http_message_or_eof_from(&mut complete_then_reset)
+                .expect("a reset at the message boundary is end-of-messages")
+                .is_none()
+        );
+    }
 
-    let incomplete_request =
-        b"POST /origin.db/chunks HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\nab";
-    let mut partial_then_reset = incomplete_request.as_slice().chain(Reset);
-    let error = read_http_request_or_eof_from(&mut partial_then_reset)
-        .expect_err("a reset inside a request body must remain an error");
-    assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
+    for incomplete_message in [
+        b"POST /origin.db/chunks HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\nab"
+            .as_slice(),
+        b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nab".as_slice(),
+    ] {
+        let mut partial_then_reset = incomplete_message.chain(Reset);
+        let error = read_http_message_or_eof_from(&mut partial_then_reset)
+            .expect_err("a reset inside an HTTP body must remain an error");
+        assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
+    }
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -2718,8 +2725,14 @@ fn handle_get_chunks_proxy_request(
     upstream.set_read_timeout(Some(Duration::from_secs(30)))?;
     upstream.set_write_timeout(Some(Duration::from_secs(30)))?;
     upstream.write_all(request)?;
-    let mut response = Vec::new();
-    upstream.read_to_end(&mut response)?;
+    // Stop at Content-Length: Windows can reset the upstream socket after
+    // sending a complete response, which must not invalidate its body.
+    let response = read_http_message_or_eof_from(&mut upstream)?.ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "upstream closed without a proxy response",
+        )
+    })?;
     if !get_chunks {
         client.write_all(&response)?;
         return Ok(false);
