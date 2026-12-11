@@ -1605,7 +1605,8 @@ index 39c5ff0..3195379 100644
    ctx.rc = SQLITE_OK;
 -  rc = bcvDispatchPut(
 +  rc = bcvDispatchPutWithCause(
-       pDisp,pBcv,zName,0,aBody,sizeof(aBody),&ctx,
+-      pDisp,pBcv,zName,0,aBody,sizeof(aBody),&ctx,
++      pDisp,pBcv,zName,"*",aBody,sizeof(aBody),&ctx,
        bcvfsSessionAttemptPutDone
    );
    if( rc==SQLITE_OK ) rc = bcvDispatchRunAll(pDisp);

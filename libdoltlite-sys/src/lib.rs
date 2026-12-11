@@ -10,12 +10,17 @@ mod error;
 
 // Keep Cargo's native curl/OpenSSL/zlib link metadata reachable through this
 // sys crate without exposing those low-level crates as part of its API.
-#[cfg(feature = "blockcachevfs")]
+#[cfg(all(feature = "blockcachevfs", not(target_os = "emscripten")))]
 extern crate curl_sys as _;
-#[cfg(feature = "blockcachevfs")]
+#[cfg(all(feature = "blockcachevfs", not(target_os = "emscripten")))]
 extern crate libz_sys as _;
-#[cfg(feature = "blockcachevfs")]
+#[cfg(all(feature = "blockcachevfs", not(target_os = "emscripten")))]
 extern crate openssl_sys as _;
+
+// The browser CBS transport calls these RustCrypto-backed digest functions,
+// keeping Emscripten builds off the native OpenSSL/curl dependency path.
+#[cfg(all(feature = "blockcachevfs", any(target_os = "emscripten", test)))]
+mod browser_crypto;
 
 #[must_use]
 pub fn SQLITE_STATIC() -> sqlite3_destructor_type {
@@ -65,6 +70,16 @@ pub mod blockcachevfs {
         pz_auth_token: *mut *mut c_char,
     ) -> c_int;
 
+    /// Request-boundary S3 credential callback used for object PUT operations.
+    pub type sqlite3_bcvfs_s3_write_auth_refresh_callback = unsafe extern "C" fn(
+        p_ctx: *mut c_void,
+        z_storage: *const c_char,
+        z_account: *const c_char,
+        z_container: *const c_char,
+        reason: c_int,
+        pz_auth_token: *mut *mut c_char,
+    ) -> c_int;
+
     /// Upload progress event with block and full-block-byte counts.
     pub type sqlite3_bcvfs_upload_progress_callback =
         unsafe extern "C" fn(*mut c_void, c_int, sqlite3_int64, sqlite3_int64);
@@ -84,6 +99,8 @@ pub mod blockcachevfs {
     pub const SQLITE_BCV_HTTPLOG_NENTRY: c_int = 6;
     /// Proactively stage dirty blocks once this percentage of the cache is occupied.
     pub const SQLITE_BCV_STAGEWATERMARK: c_int = 7;
+    /// Keep writes local and reject cloud mutations for this VFS.
+    pub const SQLITE_BCV_LOCALWRITESONLY: c_int = 8;
     pub const SQLITE_BCV_AUTH_REQUEST: c_int = 0;
     pub const SQLITE_BCV_AUTH_UNAUTHORIZED: c_int = 1;
     pub const SQLITE_BCVFS_UPLOAD_PROGRESS_UPLOADED_BLOCK: c_int = 1;
@@ -134,6 +151,11 @@ pub mod blockcachevfs {
             fs: *mut sqlite3_bcvfs,
             auth_ctx: *mut c_void,
             auth: Option<sqlite3_bcvfs_auth_refresh_callback>,
+        ) -> c_int;
+        pub fn sqlite3_bcvfs_s3_write_auth_refresh_callback(
+            fs: *mut sqlite3_bcvfs,
+            auth_ctx: *mut c_void,
+            auth: Option<sqlite3_bcvfs_s3_write_auth_refresh_callback>,
         ) -> c_int;
         pub fn sqlite3_bcvfs_upload_progress_callback(
             fs: *mut sqlite3_bcvfs,

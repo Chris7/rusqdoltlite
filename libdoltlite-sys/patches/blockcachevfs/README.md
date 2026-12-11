@@ -216,6 +216,14 @@ a later clean GET fetches and reads the verified block. The expected-size
 signal applies only to immutable-block fetches. Conditional 304 responses and
 variable-size metadata keep native behavior.
 
+`0028-local-writes-only.patch` adds an opt-in VFS mode that leaves ordinary
+SQLite writes in the bounded local dirty-block cache and disables automatic
+staging, including the separate session staging path. When cache pressure
+cannot be relieved by evicting clean blocks, SQLite receives `SQLITE_FULL`
+without an upload attempt. Explicit CBS cloud-write and publication APIs fail
+before dispatch; reads continue fetching missing blocks on demand. The native
+default remains the existing staging behavior.
+
 `0021-local-logical-file-size.patch` keeps the in-memory exact EOF current
 after successful ordinary local copy-on-write writes and truncates. The
 published manifest remains unchanged until the normal upload path runs.
@@ -283,3 +291,48 @@ upstream trunk `997acb171b` (2026-11-24).
   checkout in `tools/run_blockcachevfs_cbs_tests`. They are regressions and
   fixtures, separate from production changes. With both patch series applied,
   each Google JSON and S3 run reports zero errors from 178 tests.
+
+## Browser cloud transport
+
+`0027-browser-http-xhr.patch` sends Emscripten cloud requests through
+synchronous XMLHttpRequest in the dedicated browser worker. It keeps CBS
+request callbacks, response limits, conditional object writes, and one replay
+of the same request after a bearer-authenticated 401/403. A retryable failure
+gets at most one immediate retry because synchronous worker XHR cannot yield
+to a timer. Browser requests use only explicit authorization headers and
+reject same-origin requests by default. Browser callback-requested
+retries for invalid successful responses are queued before the request is freed,
+preserving the same bounded retry lifecycle as native CBS. Browser retries are
+immediate because synchronous worker XHR cannot yield to a timer. Browser
+block-name MD5 and session SHA-256 use RustCrypto wrappers; native CBS continues
+using libcurl and OpenSSL.
+
+`0030-s3-read-write-credentials.patch` adds S3 to the Emscripten CBS build and
+signs browser requests with the same SigV4 fields and SHA-256 bytes as the
+native implementation. The normal S3 object PUT path sends bytes directly to
+the configured bucket. It preserves conditional headers in the signature.
+Session block and attempt-marker creates use `If-None-Match: *`; mutable
+session metadata keeps its ETag `If-Match` condition. Existing immutable
+blocks still require a fetch and exact-byte verification after a create
+conflict. This flow uses no per-object GenHub request and no bucket locks.
+
+S3 sessions can configure separate credential callbacks.
+`.s3_auth_refresh(...)` supplies the read tuple for GET, HEAD, and list
+requests. `.s3_write_auth_refresh(...)` supplies the tuple for object PUTs.
+Each callback receives the storage identity and a request/unauthorized reason.
+The selected role is retained for the one auth retry. When no write callback is
+configured, PUTs fall back to the read callback; with neither callback, the
+URI's static credentials continue to serve both roles. Refreshed credentials
+are held in the individual request context, so a PUT cannot replace the URI's
+read credentials for a later read. Callers may cache one write tuple for the
+logical push and return it for each object request.
+
+Browser requests continue to reject same-origin URLs and use only explicit
+authorization headers. Native CBS continues to use libcurl and OpenSSL.
+
+Google JSON media writes use POST with ifGenerationMatch in the URL and
+X-Goog-Hash: crc32c=... in request headers. Browser reads and writes require
+response access to x-goog-generation and x-goog-hash for CBS generation
+tracking and CRC32C validation. A custom endpoint or emulator must allow the
+app origin, Authorization, Content-Type, and X-Goog-Hash request headers and
+expose those two response headers.

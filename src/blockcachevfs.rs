@@ -13,12 +13,15 @@ use std::time::Duration;
 use sha2::{Digest as _, Sha256};
 
 use crate::error::{Error, check};
-use crate::{Connection, OpenFlags, Result};
+use crate::{Connection, OpenFlags, Result, ffi};
 
 use crate::ffi::bcvutil as raw_util;
 use crate::ffi::blockcachevfs as raw;
 
 const MIN_CONTAINER_BLOCK_SIZE: u32 = 32 * 1024;
+
+#[cfg(feature = "remote")]
+pub(crate) const SQLITE_OPEN_DOLTLITE_NO_SEED: i32 = 0x0080_0000;
 
 /// An error returned by an authentication callback.
 #[derive(Debug, Clone)]
@@ -230,7 +233,7 @@ impl UploadProgressState {
     }
 }
 
-/// Why a session-owned cloud VFS is requesting an authentication token.
+/// Why a cloud VFS is requesting an authentication token.
 #[cfg(feature = "remote")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AuthRefreshReason {
@@ -247,6 +250,131 @@ pub(crate) type AuthRefreshCallback = dyn Fn(&str, &str, &str, AuthRefreshReason
     + Send
     + Sync
     + 'static;
+
+/// Short-lived S3 credentials used by an S3-backed VFS.
+#[derive(Clone, Eq, PartialEq)]
+pub struct S3Credentials {
+    access_key_id: String,
+    secret_access_key: String,
+    session_token: Option<String>,
+}
+
+impl fmt::Debug for S3Credentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("S3Credentials")
+            .field("credentials", &"[redacted]")
+            .finish()
+    }
+}
+
+impl S3Credentials {
+    /// Construct temporary S3 credentials.
+    ///
+    /// All credential fields are kept private and omitted from `Debug`.
+    /// Empty values or values containing control characters are rejected.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if any credential component is empty or contains a
+    /// control character.
+    pub fn new(
+        access_key_id: impl Into<String>,
+        secret_access_key: impl Into<String>,
+        session_token: Option<String>,
+    ) -> std::result::Result<Self, AuthError> {
+        let access_key_id = access_key_id.into();
+        let secret_access_key = secret_access_key.into();
+        if !valid_s3_access_key_id(&access_key_id)
+            || !valid_s3_credential(&secret_access_key)
+            || session_token
+                .as_deref()
+                .is_some_and(|token| !valid_s3_credential(token))
+        {
+            return Err(AuthError("invalid S3 credential component".into()));
+        }
+        Ok(Self {
+            access_key_id,
+            secret_access_key,
+            session_token,
+        })
+    }
+
+    /// Return the temporary access key ID.
+    #[must_use]
+    pub fn access_key_id(&self) -> &str {
+        &self.access_key_id
+    }
+
+    /// Return the temporary secret access key.
+    #[must_use]
+    pub fn secret_access_key(&self) -> &str {
+        &self.secret_access_key
+    }
+
+    /// Return the optional temporary session token.
+    #[must_use]
+    pub fn session_token(&self) -> Option<&str> {
+        self.session_token.as_deref()
+    }
+
+    fn encode_for_cbs(&self) -> String {
+        format!(
+            "{}\n{}\n{}",
+            self.access_key_id,
+            self.secret_access_key,
+            self.session_token.as_deref().unwrap_or_default()
+        )
+    }
+}
+
+fn valid_s3_credential(value: &str) -> bool {
+    !value.is_empty()
+        && !value
+            .bytes()
+            .any(|byte| byte.is_ascii_control() || byte == 0x7f)
+}
+
+fn valid_s3_access_key_id(value: &str) -> bool {
+    valid_s3_credential(value) && !value.contains('/')
+}
+
+#[cfg(feature = "remote")]
+pub(crate) type S3AuthRefreshCallback = dyn Fn(&str, &str, &str, AuthRefreshReason) -> std::result::Result<S3Credentials, AuthError>
+    + Send
+    + Sync
+    + 'static;
+
+#[cfg(feature = "remote")]
+fn encode_s3_auth_refresh(callback: Arc<S3AuthRefreshCallback>) -> Arc<AuthRefreshCallback> {
+    Arc::new(
+        move |storage: &str, account: &str, container: &str, reason| {
+            callback(storage, account, container, reason)
+                .map(|credentials| credentials.encode_for_cbs())
+        },
+    )
+}
+
+#[cfg(feature = "remote")]
+#[derive(Clone)]
+pub(crate) struct S3AuthRefreshOption(Arc<S3AuthRefreshCallback>);
+
+#[cfg(feature = "remote")]
+impl S3AuthRefreshOption {
+    pub(crate) fn new(callback: Arc<S3AuthRefreshCallback>) -> Self {
+        Self(callback)
+    }
+
+    pub(crate) fn callback(&self) -> Arc<S3AuthRefreshCallback> {
+        Arc::clone(&self.0)
+    }
+}
+
+#[cfg(feature = "remote")]
+impl fmt::Debug for S3AuthRefreshOption {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("S3AuthRefreshOption([configured])")
+    }
+}
 
 /// Encode temporary S3 credentials for the CBS authentication callback.
 ///
@@ -1062,6 +1190,12 @@ pub enum Config {
     /// values from 1 through 100, inclusive; its default is 90. Values outside
     /// that range make VFS initialization fail with `SQLITE_MISUSE`.
     StageWatermark(i64),
+    /// Keep SQLite writes in the local dirty-block cache and prevent this VFS
+    /// from staging or publishing them to cloud storage. Reads still fetch
+    /// missing blocks on demand. A full cache that contains only dirty blocks
+    /// returns `SQLITE_FULL` until the caller closes or discards the VFS.
+    /// The default is `false`.
+    LocalWritesOnly(bool),
 }
 
 impl Config {
@@ -1074,6 +1208,7 @@ impl Config {
             Self::HttpLogTimeout(v) => (raw::SQLITE_BCV_HTTPLOG_TIMEOUT, v),
             Self::HttpLogEntries(v) => (raw::SQLITE_BCV_HTTPLOG_NENTRY, v),
             Self::StageWatermark(v) => (raw::SQLITE_BCV_STAGEWATERMARK, v),
+            Self::LocalWritesOnly(v) => (raw::SQLITE_BCV_LOCALWRITESONLY, i64::from(v)),
         }
     }
 }
@@ -1086,6 +1221,8 @@ pub struct Builder {
     #[cfg(feature = "remote")]
     auth_refresh: Option<Box<AuthRefreshCallback>>,
     #[cfg(feature = "remote")]
+    s3_write_auth_refresh: Option<Box<AuthRefreshCallback>>,
+    #[cfg(feature = "remote")]
     upload_progress: Option<Arc<UploadProgressCallback>>,
     #[cfg(feature = "remote")]
     storage_failure: Option<StorageFailureSlot>,
@@ -1096,6 +1233,8 @@ struct AuthState {
     callback: Box<AuthCallback>,
     #[cfg(feature = "remote")]
     refresh_callback: Option<Box<AuthRefreshCallback>>,
+    #[cfg(feature = "remote")]
+    s3_write_refresh_callback: Option<Box<AuthRefreshCallback>>,
     #[cfg(feature = "remote")]
     upload_progress: Option<UploadProgressState>,
     #[cfg(feature = "remote")]
@@ -1111,6 +1250,8 @@ impl Builder {
             auth: Box::new(|_, _, _| Err(AuthError("no CBS auth callback configured".into()))),
             #[cfg(feature = "remote")]
             auth_refresh: None,
+            #[cfg(feature = "remote")]
+            s3_write_auth_refresh: None,
             #[cfg(feature = "remote")]
             upload_progress: None,
             #[cfg(feature = "remote")]
@@ -1150,6 +1291,18 @@ impl Builder {
             + 'static,
     {
         self.auth_refresh = Some(Box::new(callback));
+        self
+    }
+
+    #[cfg(feature = "remote")]
+    pub(crate) fn s3_write_auth_refresh_callback<F>(mut self, callback: F) -> Self
+    where
+        F: Fn(&str, &str, &str, AuthRefreshReason) -> std::result::Result<String, AuthError>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.s3_write_auth_refresh = Some(Box::new(callback));
         self
     }
 
@@ -1215,6 +1368,15 @@ impl Builder {
     }
 
     fn build(self) -> Result<BlockCacheVfs> {
+        let local_writes_only = self
+            .config
+            .iter()
+            .rev()
+            .find_map(|config| match config {
+                Config::LocalWritesOnly(value) => Some(*value),
+                _ => None,
+            })
+            .unwrap_or(false);
         check(crate::ffi::initialize_doltlite())?;
         let directory = cstring_path(&self.directory)?;
         let mut fs = ptr::null_mut();
@@ -1234,6 +1396,8 @@ impl Builder {
             callback: self.auth,
             #[cfg(feature = "remote")]
             refresh_callback: self.auth_refresh,
+            #[cfg(feature = "remote")]
+            s3_write_refresh_callback: self.s3_write_auth_refresh,
             #[cfg(feature = "remote")]
             upload_progress: self.upload_progress.map(|callback| UploadProgressState {
                 callback,
@@ -1255,6 +1419,20 @@ impl Builder {
                     fs,
                     auth_ptr,
                     Some(auth_refresh_trampoline),
+                )
+            };
+            if let Err(error) = check(rc) {
+                return Err(destroy_failed(fs, auth, error));
+            }
+        }
+        #[cfg(feature = "remote")]
+        if auth.s3_write_refresh_callback.is_some() {
+            let auth_ptr = (&mut *auth) as *mut AuthState as *mut c_void;
+            let rc = unsafe {
+                raw::sqlite3_bcvfs_s3_write_auth_refresh_callback(
+                    fs,
+                    auth_ptr,
+                    Some(s3_write_auth_refresh_trampoline),
                 )
             };
             if let Err(error) = check(rc) {
@@ -1298,6 +1476,7 @@ impl Builder {
         Ok(BlockCacheVfs {
             fs,
             name: self.name,
+            local_writes_only,
             _auth: Some(auth),
         })
     }
@@ -1307,6 +1486,7 @@ impl Builder {
 pub struct BlockCacheVfs {
     fs: *mut raw::sqlite3_bcvfs,
     name: CString,
+    local_writes_only: bool,
     _auth: Option<Box<AuthState>>,
 }
 
@@ -1457,6 +1637,7 @@ impl BlockCacheVfs {
         operations: &str,
         operation_id: &SessionOperationId,
     ) -> Result<(SessionId, String)> {
+        self.ensure_cloud_writes_allowed("session attachment")?;
         let session_id = SessionId::new(session_id)?;
         if self.is_daemon() {
             return Err(Error::SqliteFailure(
@@ -1565,6 +1746,7 @@ impl BlockCacheVfs {
 
     /// Upload local changes in an attached container.
     pub fn upload(&self, container: &str) -> Result<()> {
+        self.ensure_cloud_writes_allowed("upload")?;
         self.with_container(container, |container, err| unsafe {
             raw::sqlite3_bcvfs_upload(self.fs, container.as_ptr(), None, ptr::null_mut(), err)
         })
@@ -1575,6 +1757,7 @@ impl BlockCacheVfs {
     /// The remote database is deleted only after [`Self::upload`] is called
     /// for the same container.
     pub fn delete_database(&self, container: &str, database: &str) -> Result<()> {
+        self.ensure_cloud_writes_allowed("database deletion")?;
         let database = CString::new(database).map_err(Error::NulError)?;
         self.with_container(container, |container, err| unsafe {
             raw::sqlite3_bcvfs_delete(self.fs, container.as_ptr(), database.as_ptr(), err)
@@ -1599,6 +1782,7 @@ impl BlockCacheVfs {
     /// Configure the local cache to hold at least one block and to be an exact
     /// multiple of the block size.
     pub fn initialize_container(&self, storage: &Storage, block_size: Option<u32>) -> Result<()> {
+        self.ensure_cloud_writes_allowed("container initialization")?;
         let block_size = block_size
             .map(validate_container_block_size)
             .transpose()?
@@ -1619,6 +1803,7 @@ impl BlockCacheVfs {
     /// it. Fractional seconds are rounded up so an object is never treated as
     /// older than the requested duration.
     pub fn cleanup(&self, storage: &Storage, minimum_age: Duration) -> Result<()> {
+        self.ensure_cloud_writes_allowed("orphan cleanup")?;
         let minimum_age_seconds = cleanup_age_seconds(minimum_age)?;
         let handle = self.open_bcv(storage, "cleanup")?;
         let rc = unsafe { raw_util::sqlite3_bcv_cleanup(handle.0, minimum_age_seconds) };
@@ -1638,6 +1823,7 @@ impl BlockCacheVfs {
         local_path: impl AsRef<Path>,
         remote_name: &str,
     ) -> Result<()> {
+        self.ensure_cloud_writes_allowed("database creation")?;
         let local_path = local_path.as_ref();
         let metadata = std::fs::metadata(local_path).map_err(|error| {
             Error::SqliteFailure(
@@ -1739,6 +1925,20 @@ impl BlockCacheVfs {
             }
         };
         CString::new(token).map_err(Error::NulError)
+    }
+
+    fn ensure_cloud_writes_allowed(&self, operation: &str) -> Result<()> {
+        // Management and publication methods bypass SQLite's write path, so
+        // they need an explicit guard before calling the native cloud API.
+        if self.local_writes_only {
+            return Err(Error::SqliteFailure(
+                crate::ffi::Error::new(crate::ffi::SQLITE_READONLY),
+                Some(format!(
+                    "{operation} is disabled for a local-writes-only CBS VFS"
+                )),
+            ));
+        }
+        Ok(())
     }
 
     fn with_container<F>(&self, name: &str, call: F) -> Result<()>
@@ -1849,6 +2049,7 @@ pub struct CloudConnectionUri {
     storage: CloudStorageUri,
     endpoint: Option<String>,
     upload_concurrency: Option<u32>,
+    local_writes_only: bool,
     uri: String,
     block_size: Option<u32>,
 }
@@ -1864,6 +2065,7 @@ enum CloudStorageUri {
         access_id: String,
         auth_secret: String,
         credentials_to_redact: Vec<String>,
+        credentials: S3Credentials,
     },
 }
 
@@ -1999,13 +2201,747 @@ pub(crate) struct UriSessionContext {
     #[cfg(feature = "remote")]
     pub(crate) auth_refresh: Option<Arc<AuthRefreshCallback>>,
     #[cfg(feature = "remote")]
+    pub(crate) s3_auth_refresh: Option<Arc<S3AuthRefreshCallback>>,
+    #[cfg(feature = "remote")]
+    pub(crate) s3_write_auth_refresh: Option<Arc<S3AuthRefreshCallback>>,
+    #[cfg(feature = "remote")]
     pub(crate) upload_progress: Option<Arc<UploadProgressCallback>>,
     #[cfg(feature = "remote")]
     pub(crate) storage_failure: StorageFailureSlot,
 }
 
+/// Build a credential-free SQLite error for session validation and lifecycle failures.
+fn session_error(code: c_int, message: &str) -> Error {
+    Error::SqliteFailure(crate::ffi::Error::new(code), Some(message.to_owned()))
+}
+
+/// Maximum UTF-8 bytes accepted for one session-scope field.
+///
+/// This mirrors the limit used by the staged native scope-hash format. These
+/// values bind caller-supplied context into session records and accepted-head
+/// fences; they are not credentials, and the library neither authenticates the
+/// caller nor derives or enforces database and operation permissions. An
+/// application must perform those checks before opening or publishing a
+/// session.
+#[cfg(feature = "remote")]
+pub const SESSION_SCOPE_MAX_FIELD_BYTES: usize = 4096;
+
+/// Caller-authorized context bound to one session-owned cloud database.
+///
+/// `principal` identifies the already-authenticated caller, `target_database`
+/// is the exact database name this context is for, and `operations` is an
+/// opaque permitted-operation scope supplied by the caller. The library does
+/// not authenticate the principal or infer, grant, or enforce permissions from
+/// this value.
+#[cfg(feature = "remote")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SessionScope {
+    principal: String,
+    target_database: String,
+    operations: String,
+}
+
+#[cfg(feature = "remote")]
+impl SessionScope {
+    /// Validate and construct a caller-authorized session scope.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a field is empty, too long, or contains control
+    /// characters, or if the target database is not a safe DoltLite name or
+    /// ends with a reserved SQLite sidecar suffix.
+    pub fn new(
+        principal: impl AsRef<str>,
+        target_database: impl AsRef<str>,
+        operations: impl AsRef<str>,
+    ) -> Result<Self> {
+        let target_database = validate_scope_field("target database", target_database)?;
+        if !is_native_database_name(&target_database) {
+            return Err(session_error(
+                ffi::SQLITE_MISUSE,
+                "session target database must be an ASCII DoltLite database name",
+            ));
+        }
+        // SQLite interprets these exact lowercase endings as sidecars of a
+        // shorter database name. Leading-dot names are already excluded by
+        // `is_native_database_name`; that also prevents `.repo.db-lock` from
+        // colliding with DoltLite's local lock sidecar. Longer suffix
+        // near-misses such as `repo.db-wal-old` remain valid database names.
+        if ["-wal", "-shm", "-journal"]
+            .iter()
+            .any(|suffix| target_database.ends_with(*suffix))
+        {
+            return Err(session_error(
+                ffi::SQLITE_MISUSE,
+                "session target database must not end in a reserved SQLite sidecar suffix",
+            ));
+        }
+        Ok(Self {
+            principal: validate_scope_field("principal", principal)?,
+            target_database,
+            operations: validate_scope_field("operation scope", operations)?,
+        })
+    }
+
+    /// Return the caller-supplied principal binding.
+    #[must_use]
+    pub fn principal(&self) -> &str {
+        &self.principal
+    }
+
+    /// Return the exact target database name.
+    #[must_use]
+    pub fn target_database(&self) -> &str {
+        &self.target_database
+    }
+
+    /// Return the opaque permitted-operation scope.
+    #[must_use]
+    pub fn operations(&self) -> &str {
+        &self.operations
+    }
+
+    /// Check an exact database-name match without normalizing or interpreting
+    /// the caller's value. This comparison alone does not authenticate the
+    /// caller or authorize access to the database.
+    #[must_use]
+    pub fn matches_database(&self, database: &str) -> bool {
+        self.target_database == database
+    }
+}
+
+/// Reject malformed caller-supplied values before binding them into CBS session metadata.
+#[cfg(feature = "remote")]
+fn validate_scope_field(name: &str, value: impl AsRef<str>) -> Result<String> {
+    let value = value.as_ref();
+    let invalid = value.is_empty()
+        || value.len() > SESSION_SCOPE_MAX_FIELD_BYTES
+        || value.bytes().any(|byte| byte < 0x20 || byte == 0x7f);
+    if invalid {
+        return Err(session_error(
+            ffi::SQLITE_MISUSE,
+            &format!(
+                "session {name} must be non-empty, control-free, and at most {SESSION_SCOPE_MAX_FIELD_BYTES} bytes"
+            ),
+        ));
+    }
+    Ok(value.to_owned())
+}
+
+/// Keep the scoped database name to one safe DoltLite path component.
+#[cfg(feature = "remote")]
+fn is_native_database_name(value: &str) -> bool {
+    !value.starts_with('.')
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+}
+
+/// Distinguish a shared VFS attachment from a URI-owned cloud VFS session.
+#[cfg(feature = "remote")]
+#[derive(Clone)]
+enum BlockCacheSessionTarget {
+    Vfs {
+        vfs: &'static BlockCacheVfs,
+        attachment: AttachSpec,
+        alias: String,
+    },
+    Uri,
+}
+
+/// One-call construction payload for a scoped cloud session.
+///
+/// A payload can attach an existing process-lifetime VFS or own a VFS opened
+/// from a GCS/S3 database URI. Both forms bind a session UUID, caller-supplied
+/// scope, and one opaque per-request operation ID. The application remains
+/// responsible for authenticating the caller and authorizing the operation.
+#[cfg(feature = "remote")]
+#[derive(Clone)]
+pub struct BlockCacheSessionOptions {
+    target: BlockCacheSessionTarget,
+    session_id: crate::blockcachevfs::SessionId,
+    scope: SessionScope,
+    operation_id: SessionOperationId,
+    auth_refresh: Option<Arc<AuthRefreshCallback>>,
+    s3_auth_refresh: Option<Arc<S3AuthRefreshCallback>>,
+    s3_write_auth_refresh: Option<Arc<S3AuthRefreshCallback>>,
+    upload_progress: Option<Arc<UploadProgressCallback>>,
+    pub(crate) upload_concurrency: Option<u32>,
+}
+
+#[cfg(feature = "remote")]
+impl fmt::Debug for BlockCacheSessionOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut debug = f.debug_struct("BlockCacheSessionOptions");
+        match &self.target {
+            BlockCacheSessionTarget::Vfs {
+                vfs,
+                attachment,
+                alias,
+            } => {
+                debug
+                    .field("vfs", &vfs.name())
+                    .field("attachment", attachment)
+                    .field("alias", alias);
+            }
+            BlockCacheSessionTarget::Uri => {
+                debug.field("target", &"uri");
+            }
+        }
+        debug
+            .field("session_id", &self.session_id)
+            .field("scope", &self.scope)
+            .field("operation_id", &self.operation_id)
+            .field("upload_concurrency", &self.upload_concurrency)
+            .field("auth_callback_configured", &self.auth_refresh.is_some())
+            .field(
+                "s3_auth_callback_configured",
+                &self.s3_auth_refresh.is_some(),
+            )
+            .field(
+                "s3_write_auth_callback_configured",
+                &self.s3_write_auth_refresh.is_some(),
+            )
+            .field(
+                "upload_progress_callback_configured",
+                &self.upload_progress.is_some(),
+            )
+            .finish()
+    }
+}
+
+#[cfg(feature = "remote")]
+impl BlockCacheSessionOptions {
+    /// Construct a session payload for an existing process-lifetime VFS.
+    ///
+    /// The session UUID, caller-authorized scope, and per-request operation
+    /// ID are validated before the storage attachment is opened.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the session ID is invalid, the provider is not
+    /// supported for scoped attachments, or a safe local alias cannot be
+    /// derived from the attachment and session ID.
+    pub fn new(
+        vfs: &'static BlockCacheVfs,
+        attachment: AttachSpec,
+        session_id: impl AsRef<str>,
+        scope: SessionScope,
+        operation_id: SessionOperationId,
+    ) -> Result<Self> {
+        let mut attachment = attachment;
+        let canonical_provider =
+            crate::blockcachevfs::canonical_session_storage_provider(&attachment.storage.provider)?;
+        attachment.storage.provider = canonical_provider;
+        let session_id = crate::blockcachevfs::SessionId::new(session_id)?;
+        let alias = session_alias(&attachment, &session_id)?;
+        Ok(Self {
+            target: BlockCacheSessionTarget::Vfs {
+                vfs,
+                attachment,
+                alias,
+            },
+            session_id,
+            scope,
+            operation_id,
+            auth_refresh: None,
+            s3_auth_refresh: None,
+            s3_write_auth_refresh: None,
+            upload_progress: None,
+            upload_concurrency: None,
+        })
+    }
+
+    /// Construct a session payload whose VFS is owned by a GCS/S3 URI open.
+    ///
+    /// `session_id` is the client-stable UUID for one logical transfer.
+    /// `operation_id` identifies one logical request and should remain stable
+    /// for exact retries. The URI's decoded database option must match
+    /// `scope.target_database()`.
+    ///
+    /// # Arguments
+    ///
+    /// * `session_id` - Canonical non-nil UUID shared by requests in one transfer.
+    /// * `scope` - Caller-authorized principal, exact database, and operation scope.
+    /// * `operation_id` - Opaque identifier for this request or exact retry.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `session_id` is not a canonical non-nil UUID.
+    pub fn for_uri(
+        session_id: impl AsRef<str>,
+        scope: SessionScope,
+        operation_id: SessionOperationId,
+    ) -> Result<Self> {
+        Ok(Self {
+            target: BlockCacheSessionTarget::Uri,
+            session_id: crate::blockcachevfs::SessionId::new(session_id)?,
+            scope,
+            operation_id,
+            auth_refresh: None,
+            s3_auth_refresh: None,
+            s3_write_auth_refresh: None,
+            upload_progress: None,
+            upload_concurrency: None,
+        })
+    }
+
+    /// Set the upper bound on simultaneous block uploads for this URI-owned
+    /// session. When both this option and the URI's `upload_concurrency` query
+    /// parameter are set, this explicit option takes precedence. The VFS may
+    /// use fewer requests to stay within its cache and staging-buffer
+    /// limits. Values outside `1..=i32::MAX` are rejected before opening the
+    /// cloud database. This option is supported only for URI-backed sessions;
+    /// static VFS sessions configure the shared VFS with
+    /// [`crate::blockcachevfs::Config::UploadConcurrency`] when it is built.
+    #[must_use]
+    pub fn upload_concurrency(mut self, upload_concurrency: u32) -> Self {
+        self.upload_concurrency = Some(upload_concurrency);
+        self
+    }
+
+    /// Supply credentials for a session-owned Google Cloud Storage URI.
+    ///
+    /// The callback runs once while the URI-owned VFS attaches its storage
+    /// container, before each cloud request, and again after an authorization
+    /// failure. It should return the current token for the requested storage
+    /// identity. This supplies refreshed tokens without rebuilding the URI
+    /// and lets an open database continue after a short-lived token expires. The callback
+    /// is supported only by [`Self::for_uri`] with a GCS URI; using it with a
+    /// static VFS session or S3 URI causes session open to fail.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use rusqlite::blockcachevfs::AuthRefreshReason;
+    /// use rusqlite::{BlockCacheSessionOptions, SessionOperationId, SessionScope};
+    ///
+    /// # fn main() -> rusqlite::Result<()> {
+    /// let scope = SessionScope::new("alice", "default.db", "read,write")?;
+    /// let operation = SessionOperationId::from_request("POST", "/default.db/commit", b"")?;
+    /// let session = BlockCacheSessionOptions::for_uri(
+    ///     "9c539f0e-3913-4875-9f93-23627c3c015d",
+    ///     scope,
+    ///     operation,
+    /// )?
+    /// .auth_callback(|_storage, _project, _container, reason| match reason {
+    ///     AuthRefreshReason::Request | AuthRefreshReason::Unauthorized => {
+    ///         Ok("current-access-token".to_owned())
+    ///     }
+    /// });
+    /// let _ = session;
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn auth_callback<F>(mut self, callback: F) -> Self
+    where
+        F: Fn(&str, &str, &str, AuthRefreshReason) -> std::result::Result<String, AuthError>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.auth_refresh = Some(Arc::new(callback));
+        self
+    }
+
+    /// Supply rotating temporary S3 credentials for this URI-owned session.
+    ///
+    /// The callback runs before S3 requests and once after an authorization
+    /// failure. It returns the complete access-key ID, secret, and optional
+    /// session-token tuple. The URI's bucket, prefix, region, endpoint, and
+    /// database remain fixed.
+    #[must_use]
+    pub fn s3_auth_refresh<F>(mut self, callback: F) -> Self
+    where
+        F: Fn(&str, &str, &str, AuthRefreshReason) -> std::result::Result<S3Credentials, AuthError>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.s3_auth_refresh = Some(Arc::new(callback));
+        self
+    }
+
+    /// Supply rotating temporary S3 credentials for object PUT operations in
+    /// this URI-owned session.
+    ///
+    /// The callback runs before S3 object PUT requests and again after an
+    /// authorization failure. Its credentials are used only for writes. Reads
+    /// continue to use [`Self::s3_auth_refresh`] when configured, or the S3
+    /// credentials from the URI otherwise. This method is supported only for
+    /// [`Self::for_uri`] with an S3 URI.
+    #[must_use]
+    pub fn s3_write_auth_refresh<F>(mut self, callback: F) -> Self
+    where
+        F: Fn(&str, &str, &str, AuthRefreshReason) -> std::result::Result<S3Credentials, AuthError>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.s3_write_auth_refresh = Some(Arc::new(callback));
+        self
+    }
+
+    /// Report cumulative, complete-block upload progress for this URI-owned VFS.
+    ///
+    /// The callback runs synchronously after a complete block write succeeds
+    /// or an existing immutable block passes an exact-byte check. It also
+    /// reports a fixed `expected` plan after the
+    /// explicit final checkpoint has quiesced the WAL and counted remaining
+    /// dirty blocks. The plan includes already uploaded and verified-reused
+    /// blocks; its byte count is full block payload bytes, not predicted network
+    /// traffic, and excludes WAL, checkpoint, manifest, and other metadata
+    /// requests. `expected` stays `None` while DoltLite is producing data. A
+    /// complete block-work plan can reach 100% before the session manifest is
+    /// accepted or published. This callback may run during a remote transfer
+    /// or while the database is checkpointed. Do not re-enter this VFS or
+    /// connection from the callback. Panics are contained and never alter
+    /// upload or publication results. Keep the callback quick. This option is supported only for
+    /// URI-backed session options.
+    ///
+    /// ```
+    /// use rusqlite::blockcachevfs::UploadProgress;
+    /// use rusqlite::{BlockCacheSessionOptions, SessionOperationId, SessionScope};
+    ///
+    /// # fn main() -> rusqlite::Result<()> {
+    /// let scope = SessionScope::new("alice", "default.db", "push,read")?;
+    /// let operation = SessionOperationId::from_request("POST", "/default.db/commit", b"")?;
+    /// let session = BlockCacheSessionOptions::for_uri(
+    ///     "9c539f0e-3913-4875-9f93-23627c3c015d",
+    ///     scope,
+    ///     operation,
+    /// )?
+    /// .upload_progress_callback(|progress: UploadProgress| {
+    ///     eprintln!(
+    ///         "Uploaded {} blocks ({} bytes); reused {} blocks ({} bytes); plan {:?}",
+    ///         progress.uploaded_blocks,
+    ///         progress.uploaded_bytes,
+    ///         progress.reused_blocks,
+    ///         progress.reused_bytes,
+    ///         progress.expected,
+    ///     );
+    /// });
+    /// let _ = session;
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn upload_progress_callback<F>(mut self, callback: F) -> Self
+    where
+        F: Fn(crate::blockcachevfs::UploadProgress) + Send + Sync + 'static,
+    {
+        self.upload_progress = Some(Arc::new(callback));
+        self
+    }
+
+    /// Return the caller-authorized context carried by this payload.
+    #[must_use]
+    pub fn scope(&self) -> &SessionScope {
+        &self.scope
+    }
+
+    /// Return the opaque per-request operation identifier.
+    #[must_use]
+    pub fn operation_id(&self) -> &SessionOperationId {
+        &self.operation_id
+    }
+
+    pub(crate) fn is_uri(&self) -> bool {
+        matches!(self.target, BlockCacheSessionTarget::Uri)
+    }
+
+    /// Let crate tests inspect static attachment canonicalization without exposing session internals publicly.
+    #[cfg(test)]
+    pub(crate) fn attachment_for_test(&self) -> Option<&AttachSpec> {
+        match &self.target {
+            BlockCacheSessionTarget::Vfs { attachment, .. } => Some(attachment),
+            BlockCacheSessionTarget::Uri => None,
+        }
+    }
+
+    pub(crate) fn vfs_name(&self) -> Option<&str> {
+        match &self.target {
+            BlockCacheSessionTarget::Vfs { vfs, .. } => Some(vfs.name()),
+            BlockCacheSessionTarget::Uri => None,
+        }
+    }
+
+    /// Attach the configured static VFS with this payload's validated scope.
+    pub(crate) fn attach(&self) -> Result<SessionAttachment> {
+        if self.auth_refresh.is_some()
+            || self.s3_auth_refresh.is_some()
+            || self.s3_write_auth_refresh.is_some()
+        {
+            return Err(session_error(
+                ffi::SQLITE_MISUSE,
+                "cloud credential callbacks require a session-owned cloud URI",
+            ));
+        }
+        if self.upload_progress.is_some() {
+            return Err(session_error(
+                ffi::SQLITE_MISUSE,
+                "upload progress callbacks require a URI-backed session",
+            ));
+        }
+        match &self.target {
+            BlockCacheSessionTarget::Vfs {
+                vfs, attachment, ..
+            } => vfs.attach_session_scoped(
+                attachment,
+                self.session_id.as_str(),
+                self.scope.principal(),
+                self.scope.target_database(),
+                self.scope.operations(),
+                &self.operation_id,
+            ),
+            BlockCacheSessionTarget::Uri => Err(session_error(
+                ffi::SQLITE_MISUSE,
+                "URI-backed sessions are attached while opening the cloud connection",
+            )),
+        }
+    }
+
+    /// Return the only directory a server may use for a static-VFS attachment.
+    pub(crate) fn expected_directory(&self) -> Option<String> {
+        match &self.target {
+            BlockCacheSessionTarget::Vfs { alias, .. } => Some(format!("/{alias}")),
+            BlockCacheSessionTarget::Uri => None,
+        }
+    }
+
+    /// Transfer validated scope and callbacks into the URI-owned attachment path.
+    pub(crate) fn uri_context(&self, storage_failure: StorageFailureSlot) -> UriSessionContext {
+        UriSessionContext {
+            session_id: self.session_id.clone(),
+            principal: self.scope.principal().to_owned(),
+            target_database: self.scope.target_database().to_owned(),
+            operations: self.scope.operations().to_owned(),
+            operation_id: self.operation_id,
+            upload_concurrency: self.upload_concurrency,
+            auth_refresh: self.auth_refresh.as_ref().map(Arc::clone),
+            s3_auth_refresh: self.s3_auth_refresh.as_ref().map(Arc::clone),
+            s3_write_auth_refresh: self.s3_write_auth_refresh.as_ref().map(Arc::clone),
+            upload_progress: self.upload_progress.as_ref().map(Arc::clone),
+            storage_failure,
+        }
+    }
+
+    /// Opens a cloud-backed Dolt database for direct file-remote operations.
+    ///
+    /// The returned handle uses the caller-scoped session overlay and exposes
+    /// a Dolt `file://` URL that selects the owned VFS. It does not start a
+    /// listener or publish the cloud manifest. The application stages only a
+    /// successful transfer and authorizes publication separately.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if this is not a URI-backed session, if the URI is
+    /// invalid or its database does not match the scope, if the cloud database
+    /// cannot be opened, or if the operation is already in conflict.
+    pub fn open_cloud_uri(self, uri: &str) -> Result<CloudSession> {
+        if !self.is_uri() {
+            return Err(session_error(
+                ffi::SQLITE_MISUSE,
+                "direct cloud sessions require URI-backed session options",
+            ));
+        }
+        if let Some(upload_concurrency) = self.upload_concurrency {
+            crate::blockcachevfs::validate_upload_concurrency(upload_concurrency)?;
+        }
+
+        let storage_failure = Arc::new(Mutex::new(None));
+        let open_flags = OpenFlags::from_bits_retain(
+            OpenFlags::SQLITE_OPEN_READ_WRITE.bits()
+                | OpenFlags::SQLITE_OPEN_CREATE.bits()
+                | SQLITE_OPEN_DOLTLITE_NO_SEED,
+        );
+        let database = crate::blockcachevfs::open_connection_uri_with_session(
+            uri,
+            open_flags,
+            self.uri_context(Arc::clone(&storage_failure)),
+        )?;
+        let database_path = database.blockcachevfs_path().ok_or_else(|| {
+            session_error(
+                ffi::SQLITE_MISUSE,
+                "cloud session URI did not open with blockcachevfs",
+            )
+        })?;
+        let vfs_name = database.blockcachevfs_name().ok_or_else(|| {
+            session_error(
+                ffi::SQLITE_MISUSE,
+                "cloud session URI did not register a blockcachevfs VFS",
+            )
+        })?;
+        let database_url = format!("file://{database_path}?vfs={vfs_name}");
+        let session = database.blockcache_session().ok_or_else(|| {
+            session_error(
+                ffi::SQLITE_MISUSE,
+                "cloud session URI did not retain its scoped session attachment",
+            )
+        })?;
+        if session.operation_status()? == SessionOperationStatus::Conflict {
+            return Err(session_error(
+                ffi::SQLITE_CONSTRAINT,
+                "session operation conflicts with the durable accepted head",
+            ));
+        }
+
+        Ok(CloudSession {
+            database: Some(database),
+            database_url,
+            storage_failure,
+            sql_handle_open: true,
+        })
+    }
+}
+
+/// A direct cloud database session that stages Dolt writes through its VFS.
+///
+/// The owned cloud VFS connection remains bound to its caller-scoped session
+/// for the lifetime of this value. Dropping or closing it never publishes the
+/// database manifest; applications must explicitly stage the accepted
+/// checkpoint and authorize publication separately.
+#[cfg(feature = "remote")]
+pub struct CloudSession {
+    database: Option<Connection>,
+    database_url: String,
+    storage_failure: StorageFailureSlot,
+    sql_handle_open: bool,
+}
+
+#[cfg(feature = "remote")]
+impl CloudSession {
+    /// Keep access to the anchor explicit so closed sessions return a typed error.
+    fn database(&self) -> Result<&Connection> {
+        self.database
+            .as_ref()
+            .ok_or_else(|| session_error(ffi::SQLITE_MISUSE, "cloud session is already closed"))
+    }
+
+    /// Reach the durable CBS session state retained by the anchor connection.
+    fn session(&self) -> Result<&SessionAttachment> {
+        self.database()?.blockcache_session().ok_or_else(|| {
+            session_error(
+                ffi::SQLITE_MISUSE,
+                "cloud session has no scoped blockcachevfs attachment",
+            )
+        })
+    }
+
+    /// Returns the Dolt remote URL for this caller-scoped database session.
+    ///
+    /// Dolt's ordinary file remote opens this URL through the selected VFS,
+    /// keeping block reads and writes in the same scoped cloud session.
+    #[must_use]
+    pub fn database_url(&self) -> &str {
+        &self.database_url
+    }
+
+    /// Returns the connection for validating the staged branch before publication.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error after the SQL handle has been closed.
+    pub fn database_connection(&self) -> Result<&Connection> {
+        if !self.sql_handle_open {
+            return Err(session_error(
+                ffi::SQLITE_MISUSE,
+                "cloud session SQL handle is already closed",
+            ));
+        }
+        self.database()
+    }
+
+    /// Returns the durable status of this request's session operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the cloud session is closed or its durable status
+    /// cannot be read.
+    pub fn operation_status(&self) -> Result<SessionOperationStatus> {
+        self.session()?.operation_status()
+    }
+
+    /// Closes the SQLite anchor, checkpoints its graph, and accepts the session operation.
+    ///
+    /// Acceptance keeps staged blocks private; it does not upload the database
+    /// manifest or make the branch visible. Call only after all Dolt remote
+    /// connections have closed and the caller has validated the target branch.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the anchor cannot close, the operation conflicts
+    /// or has failed, or the checkpoint/accept CAS fails.
+    pub fn stage_request(&mut self) -> Result<()> {
+        self.database
+            .as_mut()
+            .ok_or_else(|| session_error(ffi::SQLITE_MISUSE, "cloud session is already closed"))?
+            .close_sql_handle()?;
+        self.sql_handle_open = false;
+
+        match self.session()?.operation_status()? {
+            SessionOperationStatus::Accepted | SessionOperationStatus::Committed => Ok(()),
+            SessionOperationStatus::Conflict => Err(session_error(
+                ffi::SQLITE_CONSTRAINT,
+                "another operation owns the session accepted head",
+            )),
+            SessionOperationStatus::Failed => Err(session_error(
+                ffi::SQLITE_CONSTRAINT,
+                "the session operation has already failed",
+            )),
+            SessionOperationStatus::New => {
+                self.session()?.checkpoint()?;
+                self.session()?.accept()
+            }
+        }
+    }
+
+    /// Returns the first typed storage failure observed by the cloud VFS.
+    #[must_use]
+    pub fn first_storage_error(&self) -> Option<StorageFailure> {
+        *self
+            .storage_failure
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Closes the cloud database and releases its session attachment without publishing it.
+    ///
+    /// If SQLite cannot close the database handle, the handle stays in this
+    /// value so the caller can retry or continue recovery.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if SQLite cannot close its database handle or the VFS
+    /// cannot detach. This method never publishes a manifest.
+    pub fn close(&mut self) -> Result<()> {
+        if let Some(database) = self.database.take() {
+            match database.close() {
+                Ok(()) => {
+                    self.sql_handle_open = false;
+                }
+                Err((database, error)) => {
+                    self.database = Some(database);
+                    return Err(error);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Optional callbacks for opening a cloud URI without creating a write session.
+#[derive(Default)]
+struct UriOpenCallbacks {
+    #[cfg(feature = "remote")]
+    auth_refresh: Option<Arc<AuthRefreshCallback>>,
+    #[cfg(feature = "remote")]
+    s3_auth_refresh: Option<Arc<S3AuthRefreshCallback>>,
+}
+
 pub(crate) fn open_connection_uri(uri: &str, flags: OpenFlags) -> Result<Connection> {
-    open_connection_uri_inner(uri, flags, None)
+    open_connection_uri_inner(uri, flags, None, UriOpenCallbacks::default())
 }
 
 #[cfg(feature = "remote")]
@@ -2014,7 +2950,54 @@ pub(crate) fn open_connection_uri_with_session(
     flags: OpenFlags,
     session: UriSessionContext,
 ) -> Result<Connection> {
-    open_connection_uri_inner(uri, flags, Some(session))
+    open_connection_uri_inner(uri, flags, Some(session), UriOpenCallbacks::default())
+}
+
+#[cfg(feature = "remote")]
+/// Open one owned cloud VFS with a credential callback independent of a write session.
+pub(crate) fn open_connection_uri_with_auth_refresh<F>(
+    uri: &str,
+    flags: OpenFlags,
+    callback: F,
+) -> Result<Connection>
+where
+    F: Fn(&str, &str, &str, AuthRefreshReason) -> std::result::Result<String, AuthError>
+        + Send
+        + Sync
+        + 'static,
+{
+    open_connection_uri_inner(
+        uri,
+        flags,
+        None,
+        UriOpenCallbacks {
+            auth_refresh: Some(Arc::new(callback)),
+            s3_auth_refresh: None,
+        },
+    )
+}
+
+#[cfg(feature = "remote")]
+pub(crate) fn open_connection_uri_with_s3_auth_refresh<F>(
+    uri: &str,
+    flags: OpenFlags,
+    callback: F,
+) -> Result<Connection>
+where
+    F: Fn(&str, &str, &str, AuthRefreshReason) -> std::result::Result<S3Credentials, AuthError>
+        + Send
+        + Sync
+        + 'static,
+{
+    open_connection_uri_inner(
+        uri,
+        flags,
+        None,
+        UriOpenCallbacks {
+            auth_refresh: None,
+            s3_auth_refresh: Some(Arc::new(callback)),
+        },
+    )
 }
 
 fn bootstrap_session_database(
@@ -2093,8 +3076,14 @@ fn open_connection_uri_inner(
     uri: &str,
     flags: OpenFlags,
     session: Option<UriSessionContext>,
+    callbacks: UriOpenCallbacks,
 ) -> Result<Connection> {
     let uri = CloudConnectionUri::parse(uri)?;
+    if session.is_some() && uri.local_writes_only {
+        return Err(cbs_uri_error(
+            "local_writes_only cannot be combined with a cloud write session",
+        ));
+    }
     let upload_concurrency = effective_upload_concurrency(
         uri.upload_concurrency,
         session
@@ -2130,9 +3119,42 @@ fn open_connection_uri_inner(
     };
 
     #[cfg(feature = "remote")]
-    let auth_refresh = session
+    let google_auth_refresh = session
         .as_ref()
-        .and_then(|session| session.auth_refresh.as_ref().map(Arc::clone));
+        .and_then(|session| session.auth_refresh.as_ref().map(Arc::clone))
+        .or(callbacks.auth_refresh);
+    #[cfg(feature = "remote")]
+    let s3_auth_refresh = session
+        .as_ref()
+        .and_then(|session| session.s3_auth_refresh.as_ref().map(Arc::clone))
+        .or(callbacks.s3_auth_refresh);
+    #[cfg(feature = "remote")]
+    let s3_write_auth_refresh = session
+        .as_ref()
+        .and_then(|session| session.s3_write_auth_refresh.as_ref().map(Arc::clone));
+    #[cfg(feature = "remote")]
+    let (auth_refresh, s3_write_auth_refresh): (
+        Option<Arc<AuthRefreshCallback>>,
+        Option<Arc<AuthRefreshCallback>>,
+    ) = match &uri.storage {
+        CloudStorageUri::Google { .. } => {
+            if s3_auth_refresh.is_some() || s3_write_auth_refresh.is_some() {
+                return Err(cbs_uri_error("S3 credential callbacks require an S3 URI"));
+            }
+            (google_auth_refresh, None)
+        }
+        CloudStorageUri::S3 { .. } => {
+            if google_auth_refresh.is_some() {
+                return Err(cbs_uri_error(
+                    "string credential refresh callbacks require a GCS URI",
+                ));
+            }
+            (
+                s3_auth_refresh.map(encode_s3_auth_refresh),
+                s3_write_auth_refresh.map(encode_s3_auth_refresh),
+            )
+        }
+    };
     #[cfg(feature = "remote")]
     let upload_progress = session
         .as_ref()
@@ -2141,13 +3163,6 @@ fn open_connection_uri_inner(
     let storage_failure = session
         .as_ref()
         .map(|session| Arc::clone(&session.storage_failure));
-    #[cfg(feature = "remote")]
-    if auth_refresh.is_some() && !matches!(&uri.storage, CloudStorageUri::Google { .. }) {
-        return Err(cbs_uri_error(
-            "credential refresh callbacks require a GCS URI",
-        ));
-    }
-
     let name = format!("rusqdoltlite-bcvfs-{}-{id}", std::process::id());
     #[cfg(feature = "remote")]
     let auth_refresh_for_initial = auth_refresh.as_ref().map(Arc::clone);
@@ -2157,10 +3172,10 @@ fn open_connection_uri_inner(
             #[cfg(feature = "remote")]
             if let Some(callback) = auth_refresh_for_initial.as_ref() {
                 let token = callback(storage, account, container, AuthRefreshReason::Request)
-                    .map_err(|_| AuthError("session URI credential provider failed".to_owned()))?;
-                if !valid_refresh_token(&token) {
+                    .map_err(|_| AuthError("cloud URI credential provider failed".to_owned()))?;
+                if !valid_refresh_value(storage, &token) {
                     return Err(AuthError(
-                        "session URI credential provider returned an invalid token".to_owned(),
+                        "cloud URI credential provider returned an invalid token".to_owned(),
                     ));
                 }
                 return Ok(token);
@@ -2170,11 +3185,21 @@ fn open_connection_uri_inner(
     if let Some(upload_concurrency) = upload_concurrency {
         builder = builder.config(Config::UploadConcurrency(upload_concurrency));
     }
+    if uri.local_writes_only {
+        builder = builder.config(Config::LocalWritesOnly(true));
+    }
     #[cfg(feature = "remote")]
     if let Some(callback) = auth_refresh {
         builder = builder.auth_refresh_callback(move |storage, account, container, reason| {
             callback(storage, account, container, reason)
         });
+    }
+    #[cfg(feature = "remote")]
+    if let Some(callback) = s3_write_auth_refresh {
+        builder =
+            builder.s3_write_auth_refresh_callback(move |storage, account, container, reason| {
+                callback(storage, account, container, reason)
+            });
     }
     #[cfg(feature = "remote")]
     if let Some(callback) = upload_progress {
@@ -2420,6 +3445,12 @@ impl CloudConnectionUri {
                     }
                 })
                 .transpose()?;
+            let credentials = S3Credentials::new(
+                access_id.clone(),
+                secret_access_key.clone(),
+                session_token.clone(),
+            )
+            .map_err(|_| cbs_uri_error("invalid S3 credentials"))?;
             let auth_secret = match session_token.as_deref() {
                 Some(session_token) => {
                     s3_secret_with_session_token(&secret_access_key, session_token)
@@ -2427,7 +3458,7 @@ impl CloudConnectionUri {
                 }
                 None => secret_access_key.clone(),
             };
-            let mut credentials_to_redact = vec![access_id.clone(), secret_access_key];
+            let mut credentials_to_redact = vec![access_id.clone(), secret_access_key.clone()];
             if let Some(session_token) = session_token {
                 credentials_to_redact.push(session_token);
             }
@@ -2437,6 +3468,7 @@ impl CloudConnectionUri {
                 access_id,
                 auth_secret,
                 credentials_to_redact,
+                credentials,
             }
         };
         let database = options
@@ -2464,6 +3496,11 @@ impl CloudConnectionUri {
             ));
         }
         let upload_concurrency = parse_upload_concurrency(options.remove("upload_concurrency"))?;
+        let local_writes_only = match options.remove("local_writes_only").as_deref() {
+            None | Some("false") => false,
+            Some("true") => true,
+            _ => return Err(cbs_uri_error("local_writes_only must be true or false")),
+        };
         if !options.is_empty() {
             return Err(cbs_uri_error("unsupported CBS URI option"));
         }
@@ -2474,6 +3511,7 @@ impl CloudConnectionUri {
             storage,
             endpoint,
             upload_concurrency,
+            local_writes_only,
             uri: uri.to_owned(),
             block_size,
         })
@@ -2522,6 +3560,36 @@ impl CloudConnectionUri {
         Self::parse(&uri)
     }
 
+    /// Keep SQLite writes in this VFS's local cache and disable its cloud-write
+    /// operations. Missing blocks are still fetched as they are read. A full
+    /// cache of dirty blocks returns `SQLITE_FULL`.
+    #[must_use]
+    pub fn with_local_writes_only(mut self) -> Self {
+        if !self.local_writes_only {
+            let (location, query) = self
+                .uri
+                .split_once('?')
+                .expect("validated cloud URI should include its query");
+            let mut options = Vec::new();
+            let mut replaced = false;
+            for option in query.split('&') {
+                let (key, _) = option.split_once('=').unwrap_or((option, ""));
+                if decode_uri_component(key).ok().as_deref() == Some("local_writes_only") {
+                    options.push(format!("{key}=true"));
+                    replaced = true;
+                } else {
+                    options.push(option.to_owned());
+                }
+            }
+            if !replaced {
+                options.push("local_writes_only=true".to_owned());
+            }
+            self.uri = format!("{location}?{}", options.join("&"));
+            self.local_writes_only = true;
+        }
+        self
+    }
+
     /// Return the original validated URI, including its credentials.
     ///
     /// Do not log or persist this value in a location accessible to
@@ -2557,6 +3625,18 @@ impl CloudConnectionUri {
         match &self.storage {
             CloudStorageUri::Google { access_token, .. } => Some(access_token),
             CloudStorageUri::S3 { .. } => None,
+        }
+    }
+
+    /// Return the credentials decoded from an S3 URI, or `None` for GCS.
+    ///
+    /// The returned value is secret material. Its `Debug` representation is
+    /// redacted; avoid logging values returned by its accessors.
+    #[must_use]
+    pub fn s3_credentials(&self) -> Option<S3Credentials> {
+        match &self.storage {
+            CloudStorageUri::S3 { credentials, .. } => Some(credentials.clone()),
+            CloudStorageUri::Google { .. } => None,
         }
     }
 
@@ -3106,6 +4186,23 @@ fn valid_refresh_token(token: &str) -> bool {
 }
 
 #[cfg(feature = "remote")]
+fn valid_refresh_value(storage: &str, value: &str) -> bool {
+    let provider = storage.split('?').next().unwrap_or_default();
+    if provider.eq_ignore_ascii_case("s3") {
+        let mut parts = value.split('\n');
+        let access_key_id = parts.next().unwrap_or_default();
+        let secret_access_key = parts.next().unwrap_or_default();
+        let session_token = parts.next().unwrap_or_default();
+        parts.next().is_none()
+            && valid_s3_access_key_id(access_key_id)
+            && valid_s3_credential(secret_access_key)
+            && (session_token.is_empty() || valid_s3_credential(session_token))
+    } else {
+        valid_refresh_token(value)
+    }
+}
+
+#[cfg(feature = "remote")]
 unsafe extern "C" fn auth_refresh_trampoline(
     ctx: *mut c_void,
     storage: *const c_char,
@@ -3113,6 +4210,31 @@ unsafe extern "C" fn auth_refresh_trampoline(
     container: *const c_char,
     reason: c_int,
     out: *mut *mut c_char,
+) -> c_int {
+    auth_refresh_trampoline_impl(ctx, storage, account, container, reason, out, false)
+}
+
+#[cfg(feature = "remote")]
+unsafe extern "C" fn s3_write_auth_refresh_trampoline(
+    ctx: *mut c_void,
+    storage: *const c_char,
+    account: *const c_char,
+    container: *const c_char,
+    reason: c_int,
+    out: *mut *mut c_char,
+) -> c_int {
+    auth_refresh_trampoline_impl(ctx, storage, account, container, reason, out, true)
+}
+
+#[cfg(feature = "remote")]
+fn auth_refresh_trampoline_impl(
+    ctx: *mut c_void,
+    storage: *const c_char,
+    account: *const c_char,
+    container: *const c_char,
+    reason: c_int,
+    out: *mut *mut c_char,
+    for_s3_write: bool,
 ) -> c_int {
     if out.is_null() || ctx.is_null() {
         return crate::ffi::SQLITE_IOERR_AUTH;
@@ -3128,7 +4250,11 @@ unsafe extern "C" fn auth_refresh_trampoline(
     };
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let state = unsafe { &*(ctx as *const AuthState) };
-        let callback = state.refresh_callback.as_ref()?;
+        let callback = if for_s3_write {
+            state.s3_write_refresh_callback.as_ref()
+        } else {
+            state.refresh_callback.as_ref()
+        }?;
         let storage = unsafe { CStr::from_ptr(storage) }.to_str().ok()?;
         let account = unsafe { CStr::from_ptr(account) }.to_str().ok()?;
         let container = unsafe { CStr::from_ptr(container) }.to_str().ok()?;
@@ -3137,7 +4263,17 @@ unsafe extern "C" fn auth_refresh_trampoline(
     let Some(Some(token)) = result.ok() else {
         return crate::ffi::SQLITE_IOERR_AUTH;
     };
-    if !valid_refresh_token(&token) {
+    let storage_name = unsafe { CStr::from_ptr(storage) }
+        .to_str()
+        .unwrap_or_default();
+    if (for_s3_write
+        && !storage_name
+            .split('?')
+            .next()
+            .unwrap_or_default()
+            .eq_ignore_ascii_case("s3"))
+        || !valid_refresh_value(storage_name, &token)
+    {
         return crate::ffi::SQLITE_IOERR_AUTH;
     }
     let Some(length) = token
@@ -3445,6 +4581,59 @@ mod tests {
     }
 
     #[test]
+    fn s3_credentials_are_typed_and_redacted() {
+        let credentials = S3Credentials::new("access-id", "secret-key", Some("session".into()))
+            .expect("valid S3 credentials");
+
+        assert_eq!(credentials.access_key_id(), "access-id");
+        assert_eq!(credentials.secret_access_key(), "secret-key");
+        assert_eq!(credentials.session_token(), Some("session"));
+        assert_eq!(credentials, credentials.clone());
+        let debug = format!("{credentials:?}");
+        for secret in ["access-id", "secret-key", "session"] {
+            assert!(!debug.contains(secret), "debug leaked {secret}");
+        }
+        assert!(debug.contains("[redacted]"));
+
+        for invalid in ["", "bad\nvalue", "bad\0value"] {
+            assert!(S3Credentials::new(invalid, "secret-key", None).is_err());
+            assert!(S3Credentials::new("access-id", invalid, None).is_err());
+            assert!(S3Credentials::new("access-id", "secret-key", Some(invalid.into())).is_err());
+        }
+        assert!(S3Credentials::new("access/id", "secret-key", None).is_err());
+    }
+
+    #[cfg(feature = "remote")]
+    #[test]
+    fn refresh_values_follow_s3_provider_selector_with_parameters() {
+        let credentials = "access-id\nsecret-key\nsession-token";
+        for selector in [
+            "s3",
+            "s3?region=us-east-1",
+            "s3?region=us-east-1&endpoint=http://127.0.0.1:4566",
+        ] {
+            assert!(
+                valid_refresh_value(selector, credentials),
+                "rejected S3 refresh credentials for selector {selector}"
+            );
+            assert!(
+                !valid_refresh_value(selector, "access-id\n"),
+                "accepted incomplete S3 refresh credentials for selector {selector}"
+            );
+        }
+
+        assert!(valid_refresh_value("google", "gcs-bearer-token"));
+        assert!(valid_refresh_value(
+            "google?endpoint=http://127.0.0.1:4443/",
+            "gcs-bearer-token"
+        ));
+        assert!(!valid_refresh_value(
+            "google?endpoint=http://127.0.0.1:4443/",
+            "bad\ntoken"
+        ));
+    }
+
+    #[test]
     fn gcs_uri_constructor_encodes_values_and_tracks_credential_free_identity() {
         for bucket in ["bucket/other", "bucket?other", "bucket#other"] {
             assert!(
@@ -3557,6 +4746,12 @@ mod tests {
             "s3://bucket/repo?vfs=blockcachevfs&region=us-east-1&access_id=s3-secret-id&secret_access_key=s3-secret-key&session_token=s3-session-token",
         )
         .expect("parse S3 URI");
+        let credentials = s3
+            .s3_credentials()
+            .expect("should return parsed S3 credentials");
+        assert_eq!(credentials.access_key_id(), "s3-secret-id");
+        assert_eq!(credentials.secret_access_key(), "s3-secret-key");
+        assert_eq!(credentials.session_token(), Some("s3-session-token"));
         let s3_debug = format!("{s3:?}");
         for credential in ["s3-secret-id", "s3-secret-key", "s3-session-token"] {
             assert!(!s3_debug.contains(credential), "debug leaked {credential}");
@@ -3683,6 +4878,53 @@ mod tests {
                 .storage_for_container("bucket/repository")
                 .provider,
             "s3?region=us-west-2&endpoint=http://127.0.0.1:4566"
+        );
+    }
+
+    #[test]
+    fn local_writes_only_uri_option_is_exact_and_builder_replaces_false() {
+        let base = "gcs://bucket/repository?vfs=blockcachevfs&project=project&access_token=token";
+        let default = CloudConnectionUri::parse(base).expect("valid default GCS URI");
+        assert!(!default.local_writes_only);
+        let false_override = CloudConnectionUri::parse(&format!("{base}&local_writes_only=false"))
+            .expect("valid false option")
+            .with_local_writes_only();
+        assert!(false_override.local_writes_only);
+        assert!(
+            CloudConnectionUri::parse(false_override.as_str())
+                .expect("builder output remains a valid URI")
+                .local_writes_only
+        );
+        let encoded_false_override =
+            CloudConnectionUri::parse(&format!("{base}&%6Cocal_writes_only=false"))
+                .expect("valid percent-encoded option")
+                .with_local_writes_only();
+        assert!(encoded_false_override.local_writes_only);
+        assert!(
+            CloudConnectionUri::parse(encoded_false_override.as_str())
+                .expect("encoded builder output remains a valid URI")
+                .local_writes_only
+        );
+
+        for value in ["true", "false"] {
+            assert_eq!(
+                CloudConnectionUri::parse(&format!("{base}&local_writes_only={value}"))
+                    .expect("valid local-write mode")
+                    .local_writes_only,
+                value == "true"
+            );
+        }
+        for value in ["", "1", "TRUE", "yes"] {
+            assert!(
+                CloudConnectionUri::parse(&format!("{base}&local_writes_only={value}")).is_err(),
+                "accepted local_writes_only={value:?}"
+            );
+        }
+        assert!(
+            CloudConnectionUri::parse(&format!(
+                "{base}&local_writes_only=true&%6Cocal_writes_only=false"
+            ))
+            .is_err()
         );
     }
 
@@ -3890,6 +5132,14 @@ mod tests {
             Config::StageWatermark(75).raw(),
             (raw::SQLITE_BCV_STAGEWATERMARK, 75)
         );
+        assert_eq!(
+            Config::LocalWritesOnly(true).raw(),
+            (raw::SQLITE_BCV_LOCALWRITESONLY, 1)
+        );
+        assert_eq!(
+            Config::LocalWritesOnly(false).raw(),
+            (raw::SQLITE_BCV_LOCALWRITESONLY, 0)
+        );
     }
 
     #[test]
@@ -3954,6 +5204,43 @@ mod tests {
                 unsafe { raw::sqlite3_bcvfs_config(fs, raw::SQLITE_BCV_STAGEWATERMARK, value) },
                 crate::ffi::SQLITE_MISUSE,
                 "watermark {value} should be rejected"
+            );
+        }
+
+        assert_eq!(
+            unsafe { raw::sqlite3_bcvfs_destroy(fs) },
+            crate::ffi::SQLITE_OK
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn local_writes_only_native_config_accepts_booleans_only() -> Result<()> {
+        let directory = tempfile::tempdir().expect("temporary CBS directory");
+        let directory = CString::new(directory.path().to_str().expect("UTF-8 temp path"))
+            .expect("path has no NUL");
+        let name = CString::new("local-writes-only-test").expect("name has no NUL");
+
+        let mut fs = ptr::null_mut();
+        let mut err = ptr::null_mut();
+        let rc = unsafe {
+            raw::sqlite3_bcvfs_create(directory.as_ptr(), name.as_ptr(), &mut fs, &mut err)
+        };
+        result_with_err(rc, &mut err)?;
+        assert!(!fs.is_null());
+
+        for value in [0, 1] {
+            assert_eq!(
+                unsafe { raw::sqlite3_bcvfs_config(fs, raw::SQLITE_BCV_LOCALWRITESONLY, value) },
+                crate::ffi::SQLITE_OK,
+                "local-write mode {value} should be accepted"
+            );
+        }
+        for value in [-1, 2, i64::MAX] {
+            assert_eq!(
+                unsafe { raw::sqlite3_bcvfs_config(fs, raw::SQLITE_BCV_LOCALWRITESONLY, value) },
+                crate::ffi::SQLITE_MISUSE,
+                "local-write mode {value} should be rejected"
             );
         }
 

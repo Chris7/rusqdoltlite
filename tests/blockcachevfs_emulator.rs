@@ -36,8 +36,8 @@ use rusqlite::blockcachevfs::{
 };
 #[cfg(feature = "remote")]
 use rusqlite::blockcachevfs::{
-    AuthError, AuthRefreshReason, SessionId, SessionStorageLayout, StorageFailureCause,
-    StorageFailurePhase, UploadProgress,
+    AuthError, AuthRefreshReason, S3Credentials, SessionId, SessionStorageLayout,
+    StorageFailureCause, StorageFailurePhase, UploadProgress,
 };
 use rusqlite::ffi::{self, blockcachevfs as raw_bcv};
 #[cfg(feature = "remote")]
@@ -2757,6 +2757,51 @@ struct BlockPutObservation {
 
 #[cfg(feature = "remote")]
 #[derive(Clone, Debug, Eq, PartialEq)]
+struct BlockGetObservation {
+    path: String,
+    authorization: Option<String>,
+    injected_status: Option<u16>,
+}
+
+#[cfg(feature = "remote")]
+const S3_READ_SESSION_TOKEN: &str = "uri-read-session-token";
+
+#[cfg(feature = "remote")]
+const S3_WRITE_SESSION_TOKEN: &str = "put-only-session-token";
+
+#[cfg(feature = "remote")]
+const S3_READ_SECRET_ACCESS_KEY: &str = "test";
+
+#[cfg(feature = "remote")]
+const S3_WRITE_SECRET_ACCESS_KEY: &str = "test";
+
+#[cfg(feature = "remote")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum S3CredentialRole {
+    Read,
+    Write,
+    Unknown,
+}
+
+#[cfg(feature = "remote")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum S3BlockRequestMethod {
+    Get,
+    Put,
+}
+
+#[cfg(feature = "remote")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct S3BlockRequestObservation {
+    method: S3BlockRequestMethod,
+    object: String,
+    credential_role: S3CredentialRole,
+    if_none_match: Option<String>,
+    injected_status: Option<u16>,
+}
+
+#[cfg(feature = "remote")]
+#[derive(Clone, Debug, Eq, PartialEq)]
 struct GuardGetObservation {
     path: String,
     status: u16,
@@ -2775,7 +2820,10 @@ struct StorageFaultProxy {
     block_gets: Arc<AtomicUsize>,
     kill_pid: Arc<AtomicUsize>,
     upload_checksums_valid: Arc<Mutex<Vec<bool>>>,
+    mutating_requests: Arc<AtomicUsize>,
+    block_get_observations: Arc<Mutex<Vec<BlockGetObservation>>>,
     block_put_observations: Arc<Mutex<Vec<BlockPutObservation>>>,
+    s3_block_request_observations: Arc<Mutex<Vec<S3BlockRequestObservation>>>,
     guard_get_observations: Arc<Mutex<Vec<GuardGetObservation>>>,
     guard_epoch_transition: Arc<AtomicBool>,
     guard_get_sequence: Arc<AtomicUsize>,
@@ -2810,8 +2858,14 @@ impl StorageFaultProxy {
         let kill_pid = Arc::new(AtomicUsize::new(0));
         let upload_checksums_valid = Arc::new(Mutex::new(Vec::new()));
         let upload_checksums_valid_thread = Arc::clone(&upload_checksums_valid);
+        let mutating_requests = Arc::new(AtomicUsize::new(0));
+        let mutating_requests_thread = Arc::clone(&mutating_requests);
+        let block_get_observations = Arc::new(Mutex::new(Vec::new()));
+        let block_get_observations_thread = Arc::clone(&block_get_observations);
         let block_put_observations = Arc::new(Mutex::new(Vec::new()));
         let block_put_observations_thread = Arc::clone(&block_put_observations);
+        let s3_block_request_observations = Arc::new(Mutex::new(Vec::new()));
+        let s3_block_request_observations_thread = Arc::clone(&s3_block_request_observations);
         let guard_get_observations = Arc::new(Mutex::new(Vec::new()));
         let guard_get_observations_thread = Arc::clone(&guard_get_observations);
         let guard_epoch_transition = Arc::new(AtomicBool::new(false));
@@ -2850,7 +2904,10 @@ impl StorageFaultProxy {
                         block_gets: &thread_block_gets,
                         kill_pid: &thread_kill_pid,
                         upload_checksums_valid: &upload_checksums_valid_thread,
+                        mutating_requests: &mutating_requests_thread,
+                        block_get_observations: &block_get_observations_thread,
                         block_put_observations: &block_put_observations_thread,
+                        s3_block_request_observations: &s3_block_request_observations_thread,
                         guard_get_observations: &guard_get_observations_thread,
                         guard_epoch_transition: &guard_epoch_transition_thread,
                         guard_get_sequence: &guard_get_sequence_thread,
@@ -2879,7 +2936,10 @@ impl StorageFaultProxy {
             block_gets,
             kill_pid,
             upload_checksums_valid,
+            mutating_requests,
+            block_get_observations,
             block_put_observations,
+            s3_block_request_observations,
             guard_get_observations,
             guard_epoch_transition,
             guard_get_sequence,
@@ -2932,11 +2992,43 @@ impl StorageFaultProxy {
             .clone()
     }
 
+    fn mutating_requests(&self) -> usize {
+        self.mutating_requests.load(Ordering::Acquire)
+    }
+
+    fn block_get_observations(&self) -> Vec<BlockGetObservation> {
+        self.block_get_observations
+            .lock()
+            .expect("lock recorded GCS block GETs")
+            .clone()
+    }
+
+    fn clear_block_get_observations(&self) {
+        self.block_get_observations
+            .lock()
+            .expect("lock recorded GCS block GETs")
+            .clear();
+    }
+
     fn block_put_observations(&self) -> Vec<BlockPutObservation> {
         self.block_put_observations
             .lock()
             .expect("lock recorded GCS block PUTs")
             .clone()
+    }
+
+    fn s3_block_request_observations(&self) -> Vec<S3BlockRequestObservation> {
+        self.s3_block_request_observations
+            .lock()
+            .expect("lock recorded S3 block request roles")
+            .clone()
+    }
+
+    fn clear_s3_block_request_observations(&self) {
+        self.s3_block_request_observations
+            .lock()
+            .expect("lock recorded S3 block request roles")
+            .clear();
     }
 
     fn guard_get_observations(&self) -> Vec<GuardGetObservation> {
@@ -3260,7 +3352,10 @@ struct StorageFaultControls<'a> {
     block_gets: &'a AtomicUsize,
     kill_pid: &'a AtomicUsize,
     upload_checksums_valid: &'a Mutex<Vec<bool>>,
+    mutating_requests: &'a AtomicUsize,
+    block_get_observations: &'a Mutex<Vec<BlockGetObservation>>,
     block_put_observations: &'a Mutex<Vec<BlockPutObservation>>,
+    s3_block_request_observations: &'a Mutex<Vec<S3BlockRequestObservation>>,
     guard_get_observations: &'a Mutex<Vec<GuardGetObservation>>,
     guard_epoch_transition: &'a AtomicBool,
     guard_get_sequence: &'a AtomicUsize,
@@ -3277,6 +3372,12 @@ fn handle_storage_fault_connection(
     stream.set_write_timeout(Some(HTTP_TEST_TIMEOUT))?;
     let (method, request_target, headers, body) = read_storage_proxy_request(stream)?;
     let request_path = storage_request_path(&request_target);
+    if ["POST", "PUT", "PATCH", "DELETE"]
+        .iter()
+        .any(|verb| method.eq_ignore_ascii_case(verb))
+    {
+        controls.mutating_requests.fetch_add(1, Ordering::AcqRel);
+    }
     let session_guard_get =
         method.eq_ignore_ascii_case("GET") && request_path.ends_with("/bcv-session/v1/guard.bcv");
     if session_guard_get && controls.guard_epoch_transition.load(Ordering::Acquire) {
@@ -3376,6 +3477,50 @@ fn handle_storage_fault_connection(
     } else {
         None
     };
+    let is_signed_s3_request = headers.iter().any(|(name, value)| {
+        name.eq_ignore_ascii_case("x-amz-date")
+            || (name.eq_ignore_ascii_case("authorization")
+                && value.starts_with("AWS4-HMAC-SHA256 "))
+    });
+    if is_signed_s3_request
+        && request_path.contains("/blocks/")
+        && request_path.ends_with(".bcv")
+        && (method.eq_ignore_ascii_case("GET") || method.eq_ignore_ascii_case("PUT"))
+    {
+        let method = if method.eq_ignore_ascii_case("GET") {
+            S3BlockRequestMethod::Get
+        } else {
+            S3BlockRequestMethod::Put
+        };
+        controls
+            .s3_block_request_observations
+            .lock()
+            .expect("lock recorded S3 block request roles")
+            .push(S3BlockRequestObservation {
+                method,
+                object: request_path.clone(),
+                credential_role: s3_credential_role(&headers),
+                if_none_match: headers
+                    .iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case("if-none-match"))
+                    .map(|(_, value)| value.clone()),
+                injected_status,
+            });
+    }
+    if request_fault == Some(StorageFaultTarget::BlockGet) {
+        controls
+            .block_get_observations
+            .lock()
+            .expect("lock recorded GCS block GETs")
+            .push(BlockGetObservation {
+                path: request_path.clone(),
+                authorization: headers
+                    .iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+                    .map(|(_, value)| value.clone()),
+                injected_status,
+            });
+    }
     if request_fault == Some(StorageFaultTarget::BlockPut) {
         if controls.guard_epoch_transition.load(Ordering::Acquire) {
             let guard_gets = controls.guard_get_sequence.load(Ordering::Acquire);
@@ -3883,6 +4028,23 @@ fn storage_fault_target(method: &str, path: &str, body: &[u8]) -> Option<Storage
     object_path
         .ends_with(".bcv")
         .then_some(StorageFaultTarget::BlockPut)
+}
+
+#[cfg(feature = "remote")]
+fn s3_credential_role(headers: &[(String, String)]) -> S3CredentialRole {
+    let Some((_, token)) = headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("x-amz-security-token"))
+    else {
+        return S3CredentialRole::Unknown;
+    };
+    if token == S3_READ_SESSION_TOKEN {
+        S3CredentialRole::Read
+    } else if token == S3_WRITE_SESSION_TOKEN {
+        S3CredentialRole::Write
+    } else {
+        S3CredentialRole::Unknown
+    }
 }
 
 #[cfg(feature = "remote")]
@@ -8044,6 +8206,33 @@ fn start_uri_session_server(
 }
 
 #[cfg(feature = "remote")]
+fn start_s3_uri_session_server_with_write_auth(
+    uri: &str,
+    session_id: &str,
+    operation_id: SessionOperationId,
+) -> rusqlite::Result<RemoteServer> {
+    let scope = SessionScope::new("emulator-transfer", "remote.db", "push,read")?;
+    let session = BlockCacheSessionOptions::for_uri(session_id, scope, operation_id)?
+        .s3_write_auth_refresh(|_, _, _, _| {
+            S3Credentials::new(
+                "test",
+                S3_WRITE_SECRET_ACCESS_KEY,
+                Some(S3_WRITE_SESSION_TOKEN.to_owned()),
+            )
+        });
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+        | OpenFlags::SQLITE_OPEN_CREATE
+        | OpenFlags::SQLITE_OPEN_URI
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    RemoteServer::start_with_options(
+        uri,
+        &RemoteServerOptions::new()
+            .database_open_flags(flags)
+            .blockcache_session(session),
+    )
+}
+
+#[cfg(feature = "remote")]
 fn start_uri_session_server_with_upload_concurrency_and_progress<F>(
     uri: &str,
     session_id: &str,
@@ -8146,6 +8335,17 @@ fn seed_uri_session_fault_data(database: &Connection) -> rusqlite::Result<()> {
         "CREATE TABLE fault_data(id INTEGER PRIMARY KEY, value TEXT NOT NULL);
          INSERT INTO fault_data VALUES (1, 'seed');",
     )
+}
+
+#[cfg(feature = "remote")]
+fn seed_local_writes_only_data(database: &Connection) -> rusqlite::Result<()> {
+    database.execute_batch(
+        "CREATE TABLE local_values(id INTEGER PRIMARY KEY, value TEXT NOT NULL);
+         INSERT INTO local_values VALUES (1, 'seed');
+         CREATE TABLE block_data(id INTEGER PRIMARY KEY, data BLOB NOT NULL);
+         INSERT INTO block_data VALUES (1, zeroblob(4194304));",
+    )?;
+    database.upload()
 }
 
 #[cfg(feature = "remote")]
@@ -8691,7 +8891,7 @@ fn google_uri_session_handoff_keeps_accepted_graph_private_until_upload() {
 #[cfg(all(feature = "remote", not(target_arch = "wasm32")))]
 #[test]
 #[ignore = "requires the pinned local GCS emulator container"]
-fn google_uri_staged_graph_is_private_until_server_publication() {
+fn google_cloud_session_file_remote_reads_and_stages_until_server_publication() {
     let suffix = unique_suffix();
     let endpoint = std::env::var("BLOCKCACHEVFS_GCS_EMULATOR")
         .unwrap_or_else(|_| "http://127.0.0.1:4443".into());
@@ -8715,69 +8915,131 @@ fn google_uri_staged_graph_is_private_until_server_publication() {
             .expect("derive stable graph publication operation ID")
     };
     let temp = tempfile::tempdir().expect("staged graph tempdir");
-    let source =
-        Connection::open(temp.path().join("source.db")).expect("create direct GCS push source");
-    source
-        .execute_batch(
-            "CREATE TABLE widgets(id INTEGER PRIMARY KEY, value TEXT NOT NULL);
-             INSERT INTO widgets VALUES(1, 'staged');",
-        )
-        .expect("write source graph row");
-    let _: String = source
-        .query_row(
-            "SELECT dolt_commit('-A', '-m', 'staged graph')",
-            [],
-            |row| row.get(0),
-        )
-        .expect("commit source graph");
+    let seed_path = temp.path().join("seed.db");
+    let seed = Connection::open(&seed_path).expect("create published base graph");
+    seed.execute_batch(
+        "CREATE TABLE widgets(id INTEGER PRIMARY KEY, value TEXT NOT NULL);
+         INSERT INTO widgets VALUES(1, 'base');",
+    )
+    .expect("write base graph row");
+    let _: i64 = seed
+        .query_row("SELECT dolt_add('-A')", [], |row| row.get(0))
+        .expect("stage base graph");
+    let base_hash: String = seed
+        .query_row("SELECT dolt_commit('-m', 'base graph')", [], |row| {
+            row.get(0)
+        })
+        .expect("commit base graph");
+    seed.close().expect("close base graph seed database");
 
-    let mut client_server = start_graph_uri_session_server(&uri, &session_id, operation_id())
-        .expect("start client-owned session server");
+    let storage =
+        Storage::google_json_with_endpoint("test-project", format!("{bucket}/{prefix}"), &endpoint);
+    let bootstrap_cache = tempfile::tempdir().expect("base graph CBS cache directory");
+    let bootstrap_vfs = BlockCacheVfs::builder(bootstrap_cache.path())
+        .expect("base graph CBS VFS builder")
+        .auth_callback(|_, _, _| Ok("bootstrap-token".to_owned()))
+        .init_owned()
+        .expect("initialize base graph CBS VFS");
+    bootstrap_vfs
+        .initialize_container(&storage, None)
+        .expect("initialize the published graph container");
+    bootstrap_vfs
+        .create_database(&storage, &seed_path, "default.db")
+        .expect("publish base graph before the CAB session opens");
+    drop(bootstrap_vfs);
     let manifest_name = layout.manifest_object.clone();
     let initial_manifest = fetch_google_object(&endpoint, bucket, &manifest_name);
-    let remote_url = client_server.database_url("default.db");
+
+    let scope = SessionScope::new("graph-transfer", "default.db", "push,read")
+        .expect("valid direct cloud session scope");
+    let mut client_session = BlockCacheSessionOptions::for_uri(&session_id, scope, operation_id())
+        .expect("create direct cloud session options")
+        .auth_callback(|_, _, _, _| Ok("remote-server-token".to_owned()))
+        .open_cloud_uri(&uri)
+        .expect("open the published graph through a CAB-scoped cloud session");
+    let remote_url = client_session.database_url().to_owned();
+    assert!(
+        remote_url.starts_with("file://") && remote_url.contains("?vfs="),
+        "Dolt must use its file remote against the session-owned VFS: {remote_url}"
+    );
+    assert!(
+        !remote_url.contains("remote-server-token"),
+        "the remote URL must not include CAB credentials"
+    );
+
+    // Clone first to exercise direct client reads of the published graph, then
+    // push a new commit through the same ordinary Dolt file-remote interface.
+    let source = Connection::open(temp.path().join("source.db"))
+        .expect("create local clone for direct GCS file remote");
+    let _: i64 = source
+        .query_row("SELECT dolt_clone(?1)", params![remote_url], |row| {
+            row.get(0)
+        })
+        .expect("read the published graph through Dolt's file remote");
+    let cloned_base_hash: String = source
+        .query_row("SELECT dolt_hashof('main')", [], |row| row.get(0))
+        .expect("read cloned base branch hash");
+    assert_eq!(cloned_base_hash, base_hash);
+    let base_value: String = source
+        .query_row("SELECT value FROM widgets WHERE id = 1", [], |row| {
+            row.get(0)
+        })
+        .expect("read published base graph row through Dolt clone");
+    assert_eq!(base_value, "base");
+
+    source
+        .execute("INSERT INTO widgets VALUES(2, 'staged')", [])
+        .expect("write graph update to direct-push clone");
+    let _: i64 = source
+        .query_row("SELECT dolt_add('-A')", [], |row| row.get(0))
+        .expect("stage direct-push graph update");
+    let pushed_hash: String = source
+        .query_row("SELECT dolt_commit('-m', 'staged graph')", [], |row| {
+            row.get(0)
+        })
+        .expect("commit direct-push graph update");
     let _: i64 = source
         .query_row(
-            "SELECT dolt_remote('add', 'origin', ?1)",
+            "SELECT dolt_remote('set-url', 'origin', ?1)",
             params![remote_url],
             |row| row.get(0),
         )
-        .expect("add direct GCS session server as source remote");
+        .expect("point the clone's ordinary Dolt remote at the CAB VFS path");
     let _: i64 = source
         .query_row("SELECT dolt_push('origin', 'main')", [], |row| row.get(0))
-        .expect("push committed graph to the client-owned session server");
-    let pushed_hash: String = source
-        .query_row("SELECT dolt_hashof('main')", [], |row| row.get(0))
-        .expect("read source branch hash");
-    let client_database = client_server
+        .expect("push directly to the session-owned VFS without a Dolt TCP server");
+    let staged_hash: String = client_session
         .database_connection()
-        .expect("running URI server exposes its database for inspection");
-    let staged_hash: String = client_database
+        .expect("direct cloud session exposes its database for ref validation")
         .query_row("SELECT dolt_hashof('main')", [], |row| row.get(0))
-        .expect("read accepted branch before staging");
+        .expect("validate target branch after direct push");
     assert_eq!(staged_hash, pushed_hash);
+    assert!(
+        client_session.first_storage_error().is_none(),
+        "direct GCS push must not leave a terminal storage failure"
+    );
 
-    client_server
+    client_session
         .stage_request()
         .expect("checkpoint and accept the graph without publication");
     assert!(
-        client_server.database_connection().is_none(),
-        "the SQL accessor must be unavailable after the server is quiesced"
+        client_session.database_connection().is_err(),
+        "the direct session must close SQL before staging and accepting"
     );
     assert_eq!(
-        client_server
+        client_session
             .operation_status()
-            .expect("read accepted operation status"),
+            .expect("read accepted direct operation status"),
         SessionOperationStatus::Accepted
     );
-    client_server
+    client_session
         .close()
-        .expect("close staged client server without publication");
+        .expect("close staged client session without publication");
 
     assert_eq!(
         fetch_google_object(&endpoint, bucket, &manifest_name),
         initial_manifest,
-        "staging must leave the published manifest byte-for-byte unchanged"
+        "client staging must leave the published manifest byte-for-byte unchanged"
     );
     let listing = list_google_objects(&endpoint, bucket, &prefix);
     let blocks_prefix = layout.blocks_prefix.clone();
@@ -8839,11 +9101,15 @@ fn google_uri_staged_graph_is_private_until_server_publication() {
     );
 
     let unpublished = Connection::open_with_flags(&uri, read_only_flags)
-        .expect("read published graph before final server upload");
-    let unpublished_branches: i64 = unpublished
-        .query_row("SELECT count(*) FROM dolt_branches", [], |row| row.get(0))
-        .expect("read published refs before final upload");
-    assert_eq!(unpublished_branches, 0);
+        .expect("read published base graph before final server upload");
+    let unpublished_hash: String = unpublished
+        .query_row("SELECT dolt_hashof('main')", [], |row| row.get(0))
+        .expect("read published base branch before final upload");
+    assert_eq!(unpublished_hash, base_hash);
+    let unpublished_rows: i64 = unpublished
+        .query_row("SELECT count(*) FROM widgets", [], |row| row.get(0))
+        .expect("read published base rows before final upload");
+    assert_eq!(unpublished_rows, 1);
     unpublished
         .close()
         .expect("close reader before final server upload");
@@ -8866,7 +9132,7 @@ fn google_uri_staged_graph_is_private_until_server_publication() {
     let accepted_rows: i64 = server_database
         .query_row("SELECT count(*) FROM widgets", [], |row| row.get(0))
         .expect("inspect accepted graph rows before final upload");
-    assert_eq!(accepted_rows, 1);
+    assert_eq!(accepted_rows, 2);
 
     server
         .upload()
@@ -8884,9 +9150,15 @@ fn google_uri_staged_graph_is_private_until_server_publication() {
         .expect("read published branch hash");
     let published_rows: i64 = published
         .query_row("SELECT count(*) FROM widgets", [], |row| row.get(0))
-        .expect("read published graph row");
+        .expect("read published graph rows");
     assert_eq!(published_hash, pushed_hash);
-    assert_eq!(published_rows, 1);
+    assert_eq!(published_rows, 2);
+    let published_value: String = published
+        .query_row("SELECT value FROM widgets WHERE id = 2", [], |row| {
+            row.get(0)
+        })
+        .expect("read published direct-push row");
+    assert_eq!(published_value, "staged");
     published.close().expect("close published graph reader");
     source.close().expect("close direct GCS push source");
 }
@@ -8996,6 +9268,100 @@ fn google_uri_remote_server_publishes_repeated_pushes() {
 #[ignore = "requires the pinned local S3 emulator container"]
 fn s3_uri_remote_server_publishes_repeated_pushes() {
     run_uri_remote_server_push_workflow("s3");
+}
+
+#[cfg(all(feature = "remote", not(target_arch = "wasm32")))]
+#[test]
+#[ignore = "requires the pinned local S3 emulator container"]
+fn s3_uri_session_separates_put_credentials_and_verifies_create_only_blocks() {
+    let endpoint = std::env::var("BLOCKCACHEVFS_S3_EMULATOR")
+        .unwrap_or_else(|_| "http://127.0.0.1:4566".into());
+    let suffix = unique_suffix();
+    let bucket = format!("rust-s3-write-auth-{suffix}");
+    ensure_s3_bucket(&endpoint, &bucket);
+    let proxy = StorageFaultProxy::start(&endpoint);
+    let prefix = format!("{suffix}/uri/separate-write-auth/");
+    let uri = format!(
+        "s3://{bucket}/{prefix}?vfs=blockcachevfs&region=us-east-1&access_id=test&secret_access_key={}&session_token={}&endpoint={}&database=remote.db",
+        encode_query_value(S3_READ_SECRET_ACCESS_KEY),
+        encode_query_value(S3_READ_SESSION_TOKEN),
+        encode_query_value(&proxy.url),
+    );
+    let session_id = Uuid::new_v4().to_string();
+    let operation_id =
+        SessionOperationId::from_request("POST", "/remote.db/commit", session_id.as_bytes())
+            .expect("derive separate S3 write-auth operation ID");
+    let mut server = start_s3_uri_session_server_with_write_auth(&uri, &session_id, operation_id)
+        .expect("start S3 URI session with PutObject-only credentials");
+    let database = server
+        .database_connection()
+        .expect("S3 URI session exposes its SQLite anchor");
+    configure_uri_session_test_cache_with(database, 64 * 1024 * 1024, 90);
+    database
+        .execute_batch("PRAGMA synchronous=OFF;")
+        .expect("defer S3 session writes until request completion");
+    seed_uri_session_fault_data(database).expect("seed separate S3 write-auth database");
+    stage_session_small_update(database, "OFF").expect("stage separate S3 write-auth update");
+    database
+        .execute_batch("COMMIT")
+        .expect("commit separate S3 write-auth update");
+
+    proxy.clear_s3_block_request_observations();
+    proxy.configure(
+        StorageFaultTarget::BlockPut,
+        StorageFaultAction::CreateThenReject,
+    );
+    proxy.arm();
+    server
+        .complete_request()
+        .expect("accept a block that was created before its conditional retry response");
+    proxy.disarm();
+
+    let observations = proxy.s3_block_request_observations();
+    let block_puts = observations
+        .iter()
+        .filter(|observation| observation.method == S3BlockRequestMethod::Put)
+        .collect::<Vec<_>>();
+    assert!(
+        !block_puts.is_empty(),
+        "checkpoint should PUT S3 block objects"
+    );
+    assert!(
+        block_puts.iter().all(|observation| {
+            observation.credential_role == S3CredentialRole::Write
+                && observation.if_none_match.as_deref() == Some("*")
+        }),
+        "block PUTs should use the distinct write tuple and create-only condition: {observations:?}"
+    );
+    assert_eq!(
+        proxy.faulted(),
+        1,
+        "proxy should synthesize one 412 response"
+    );
+    let rejected_put_index = observations
+        .iter()
+        .position(|observation| {
+            observation.method == S3BlockRequestMethod::Put
+                && observation.injected_status == Some(412)
+        })
+        .expect("proxy should pre-create one block and return 412");
+    let rejected_put = &observations[rejected_put_index];
+    assert!(
+        observations
+            .iter()
+            .skip(rejected_put_index + 1)
+            .any(|observation| {
+                observation.method == S3BlockRequestMethod::Get
+                    && observation.object == rejected_put.object
+                    && observation.credential_role == S3CredentialRole::Read
+            }),
+        "the existing block should be verified with the URI read tuple: {observations:?}"
+    );
+
+    server
+        .upload()
+        .expect("publish the accepted S3 session checkpoint");
+    server.close().expect("close the S3 URI session");
 }
 
 #[cfg(all(feature = "remote", not(target_arch = "wasm32")))]
@@ -10459,6 +10825,292 @@ fn google_uri_session_retries_the_same_block_after_401_and_403() {
             .close()
             .unwrap_or_else(|error| panic!("close HTTP {status} database reader: {error:?}"));
     }
+}
+
+#[cfg(all(feature = "remote", not(target_arch = "wasm32")))]
+#[test]
+#[ignore = "requires the pinned local GCS emulator container"]
+fn google_vfs_local_writes_only_never_stages_or_publishes_dirty_blocks() {
+    let endpoint = std::env::var("BLOCKCACHEVFS_GOOGLE_JSON_ENDPOINT")
+        .or_else(|_| std::env::var("BLOCKCACHEVFS_GCS_EMULATOR"))
+        .unwrap_or_else(|_| "http://127.0.0.1:19025".into());
+    let bucket = "app_storage";
+    ensure_google_bucket(&endpoint, bucket);
+    let prefix = format!("{}/vfs/local-writes-only/", unique_suffix());
+    let direct_uri = format!(
+        "{}&block_size=65536",
+        remote_server_database_uri("google", &endpoint, bucket, &prefix)
+    );
+    let create_flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+        | OpenFlags::SQLITE_OPEN_CREATE
+        | OpenFlags::SQLITE_OPEN_URI
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let seed = Connection::open_with_flags(&direct_uri, create_flags)
+        .expect("create direct GCS database for local-only test");
+    seed_local_writes_only_data(&seed).expect("seed direct GCS database");
+    seed.close().expect("close seeded GCS database");
+
+    let proxy = StorageFaultProxy::start(&endpoint);
+    let container = format!("{bucket}/{prefix}");
+    let storage = Storage::google_json_with_endpoint("test-project", &container, &proxy.url);
+    let cache_directory = tempfile::tempdir().expect("local-only VFS cache directory");
+    let alias = format!("local_only_{}", std::process::id());
+    let vfs = BlockCacheVfs::builder(cache_directory.path())
+        .expect("local-only VFS builder")
+        .name(&format!("local-writes-only-{}", unique_suffix()))
+        .expect("valid local-only VFS name")
+        .config(Config::CacheSize(1024 * 1024))
+        .config(Config::StageWatermark(1))
+        .config(Config::LocalWritesOnly(true))
+        .auth_callback(|_, _, _| Ok("remote-server-token".to_owned()))
+        .init_owned()
+        .expect("initialize local-only VFS with a bounded cache");
+    vfs.attach(&AttachSpec::new(storage).alias(&alias))
+        .expect("attach existing remote database through local-only VFS");
+    let read_write_flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+        | OpenFlags::SQLITE_OPEN_URI
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let database = vfs
+        .open_with_flags(format!("/{alias}/remote.db"), read_write_flags)
+        .expect("open existing GCS database with local-only VFS writes");
+
+    database
+        .execute(
+            "UPDATE local_values SET value = ?1 WHERE id = 1",
+            ["local edit"],
+        )
+        .expect("write a local edit before cache pressure");
+    let pressure = database.execute(
+        "UPDATE block_data SET data = randomblob(4194304) WHERE id = 1",
+        [],
+    );
+    assert!(
+        matches!(pressure, Err(rusqlite::Error::SqliteFailure(code, _))
+            if code.extended_code == ffi::SQLITE_FULL
+                || code.extended_code & 0xff == ffi::SQLITE_FULL),
+        "cache pressure should return SQLITE_FULL without staging: {pressure:?}"
+    );
+    let local_value: String = database
+        .query_row("SELECT value FROM local_values WHERE id = 1", [], |row| {
+            row.get(0)
+        })
+        .expect("read dirty local edit after pressure failure");
+    assert_eq!(local_value, "local edit");
+
+    let upload_error = vfs
+        .upload(&alias)
+        .expect_err("explicit upload must be blocked for the read CAB VFS");
+    assert!(
+        matches!(&upload_error, rusqlite::Error::SqliteFailure(code, _)
+            if code.extended_code == ffi::SQLITE_READONLY),
+        "explicit upload should fail locally with SQLITE_READONLY: {upload_error:?}"
+    );
+    assert_eq!(
+        proxy.mutating_requests(),
+        0,
+        "local-only writes, pressure, and explicit upload must issue no cloud mutation requests"
+    );
+    database.close().expect("discard local-only cache");
+    drop(vfs);
+    assert_eq!(
+        proxy.mutating_requests(),
+        0,
+        "closing a local-only connection must not stage or publish its dirty cache"
+    );
+
+    let canonical = Connection::open_with_flags(
+        &direct_uri,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_URI
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .expect("reopen canonical direct GCS database");
+    let canonical_value: String = canonical
+        .query_row("SELECT value FROM local_values WHERE id = 1", [], |row| {
+            row.get(0)
+        })
+        .expect("read canonical value after discarding local cache");
+    assert_eq!(canonical_value, "seed");
+    let canonical_blob_length: i64 = canonical
+        .query_row(
+            "SELECT length(data) FROM block_data WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )
+        .expect("read canonical blob length after discarding local cache");
+    assert_eq!(canonical_blob_length, 4_194_304);
+    canonical.close().expect("close canonical GCS reader");
+}
+
+#[cfg(all(feature = "remote", not(target_arch = "wasm32")))]
+#[test]
+#[ignore = "requires the pinned local GCS emulator container"]
+fn google_uri_auth_refresh_preserves_local_only_dirty_cache() {
+    let endpoint = std::env::var("BLOCKCACHEVFS_GOOGLE_JSON_ENDPOINT")
+        .or_else(|_| std::env::var("BLOCKCACHEVFS_GCS_EMULATOR"))
+        .unwrap_or_else(|_| "http://127.0.0.1:19025".into());
+    let bucket = "app_storage";
+    ensure_google_bucket(&endpoint, bucket);
+    let prefix = format!("{}/uri/local-writes-only-refresh/", unique_suffix());
+    let direct_uri = format!(
+        "{}&block_size=65536",
+        remote_server_database_uri("google", &endpoint, bucket, &prefix)
+    );
+    let create_flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+        | OpenFlags::SQLITE_OPEN_CREATE
+        | OpenFlags::SQLITE_OPEN_URI
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let seed = Connection::open_with_flags(&direct_uri, create_flags)
+        .expect("create direct GCS database for auth-refresh test");
+    seed_local_writes_only_data(&seed).expect("seed direct GCS database");
+    seed.close().expect("close seeded GCS database");
+    let secondary_direct_uri = direct_uri.replace("database=remote.db", "database=secondary.db");
+    let secondary_seed = Connection::open_with_flags(&secondary_direct_uri, create_flags)
+        .expect("create second direct GCS database for an uncached read");
+    seed_local_writes_only_data(&secondary_seed).expect("seed second direct GCS database");
+    secondary_seed
+        .close()
+        .expect("close second seeded GCS database");
+
+    let proxy = StorageFaultProxy::start(&endpoint);
+    let local_uri = format!(
+        "{}&block_size=65536&local_writes_only=true",
+        remote_server_database_uri("google", &proxy.url, bucket, &prefix)
+    );
+    let read_write_flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+        | OpenFlags::SQLITE_OPEN_URI
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let unauthorized_calls = Arc::new(AtomicUsize::new(0));
+    let callback_unauthorized_calls = Arc::clone(&unauthorized_calls);
+    let callback_scopes = Arc::new(Mutex::new(Vec::new()));
+    let callback_scopes_record = Arc::clone(&callback_scopes);
+    let database = Connection::open_with_flags_and_cloud_auth_refresh(
+        &local_uri,
+        read_write_flags,
+        move |storage, account, container, reason| {
+            callback_scopes_record
+                .lock()
+                .expect("record stable URI auth identity")
+                .push((
+                    storage.to_owned(),
+                    account.to_owned(),
+                    container.to_owned(),
+                    reason,
+                ));
+            match reason {
+                AuthRefreshReason::Request => Ok("expired-read-token".to_owned()),
+                AuthRefreshReason::Unauthorized => {
+                    callback_unauthorized_calls.fetch_add(1, Ordering::AcqRel);
+                    Ok("fresh-read-token".to_owned())
+                }
+            }
+        },
+    )
+    .expect("open existing GCS database with a URI-owned auth callback");
+    database
+        .execute(
+            "UPDATE local_values SET value = ?1 WHERE id = 1",
+            ["dirty survives renewal"],
+        )
+        .expect("write a dirty local value before auth renewal");
+    let database_path = database
+        .blockcachevfs_path()
+        .expect("URI-owned connection should expose its CBS path");
+    let (container_path, _) = database_path
+        .rsplit_once('/')
+        .expect("CBS database path should have a container component");
+    let vfs_name = database
+        .blockcachevfs_name()
+        .expect("URI-owned connection should expose its CBS VFS name");
+    let secondary_uri = format!("file://{container_path}/secondary.db?vfs={vfs_name}");
+
+    proxy.configure(
+        StorageFaultTarget::BlockGet,
+        StorageFaultAction::Unauthorized,
+    );
+    proxy.clear_block_get_observations();
+    proxy.arm();
+    let secondary = Connection::open_with_flags(
+        &secondary_uri,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_URI
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .expect("open a second database through the anchored local-only VFS");
+    let remote_slice: Vec<u8> = secondary
+        .query_row(
+            "SELECT substr(data, 3500000, 16) FROM block_data WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )
+        .expect("fetch an uncached remote block after one denied request");
+    proxy.disarm();
+    secondary.close().expect("close second VFS-backed reader");
+    assert_eq!(remote_slice.len(), 16);
+    assert!(remote_slice.iter().all(|byte| *byte == 0));
+
+    assert!(
+        proxy.matched() >= 1,
+        "the proxy should observe at least one block fetch"
+    );
+    assert_eq!(proxy.faulted(), 1, "the proxy should inject one 401");
+    assert_eq!(
+        unauthorized_calls.load(Ordering::Acquire),
+        1,
+        "the URI-owned callback should renew once after the 401"
+    );
+    let observations = proxy.block_get_observations();
+    let denied = observations
+        .iter()
+        .find(|observation| observation.injected_status == Some(401))
+        .expect("proxy should record the denied block GET");
+    let retry = observations
+        .iter()
+        .find(|observation| {
+            observation.path == denied.path && observation.injected_status.is_none()
+        })
+        .expect("CBS should retry the same block GET after renewal");
+    assert_ne!(denied.authorization, retry.authorization);
+
+    let scopes = callback_scopes
+        .lock()
+        .expect("read stable URI auth identity")
+        .clone();
+    let first_scope = scopes
+        .first()
+        .expect("URI auth callback should receive an initial request");
+    assert!(
+        scopes.iter().all(|scope| scope.0 == first_scope.0
+            && scope.1 == first_scope.1
+            && scope.2 == first_scope.2),
+        "credential renewal must retain storage, account, and container identity: {scopes:?}"
+    );
+
+    let local_value: String = database
+        .query_row("SELECT value FROM local_values WHERE id = 1", [], |row| {
+            row.get(0)
+        })
+        .expect("read the dirty local value after auth renewal");
+    assert_eq!(local_value, "dirty survives renewal");
+    let upload_error = database
+        .upload()
+        .expect_err("URI-owned local-only VFS must block explicit publication");
+    assert!(
+        matches!(&upload_error, rusqlite::Error::SqliteFailure(code, _)
+            if code.extended_code == ffi::SQLITE_READONLY),
+        "URI-owned explicit upload should fail locally with SQLITE_READONLY: {upload_error:?}"
+    );
+    assert_eq!(
+        proxy.mutating_requests(),
+        0,
+        "a read-only auth renewal and local write must issue no cloud mutation requests"
+    );
+    drop(database);
+    assert_eq!(
+        proxy.mutating_requests(),
+        0,
+        "dropping a local-only URI connection must discard, not publish, its dirty cache"
+    );
 }
 
 #[cfg(all(feature = "remote", not(target_arch = "wasm32")))]

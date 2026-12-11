@@ -90,10 +90,17 @@ pub use crate::bind::BindIndex;
 #[cfg(all(
     feature = "remote",
     feature = "blockcachevfs",
-    not(target_arch = "wasm32")
+    not(all(target_family = "wasm", target_os = "unknown"))
+))]
+pub use crate::blockcachevfs::S3Credentials;
+#[cfg(all(
+    feature = "remote",
+    feature = "blockcachevfs",
+    not(all(target_family = "wasm", target_os = "unknown"))
 ))]
 pub use crate::blockcachevfs::{
-    SESSION_OPERATION_ID_BYTES, SessionOperationId, SessionOperationStatus,
+    BlockCacheSessionOptions, CloudSession, SESSION_OPERATION_ID_BYTES,
+    SESSION_SCOPE_MAX_FIELD_BYTES, SessionOperationId, SessionOperationStatus, SessionScope,
 };
 #[cfg(feature = "cache")]
 pub use crate::cache::CachedStatement;
@@ -106,14 +113,6 @@ pub use crate::ffi::ErrorCode;
 #[cfg(feature = "load_extension")]
 pub use crate::load_extension_guard::LoadExtensionGuard;
 pub use crate::params::{Params, ParamsFromIter, params_from_iter};
-#[cfg(all(
-    feature = "remote",
-    feature = "blockcachevfs",
-    not(target_arch = "wasm32")
-))]
-pub use crate::remote_server::{
-    BlockCacheSessionOptions, SESSION_SCOPE_MAX_FIELD_BYTES, SessionScope,
-};
 #[cfg(all(feature = "remote", not(target_arch = "wasm32")))]
 pub use crate::remote_server::{RemoteAuthenticator, RemoteServer, RemoteServerOptions};
 pub use crate::row::{AndThenRows, Map, MappedRows, Row, RowIndex, Rows};
@@ -578,6 +577,107 @@ impl Connection {
             ))]
             cbs: None,
         })
+    }
+
+    /// Open a GCS URI while keeping credential renewal attached to its owned VFS.
+    ///
+    /// The URI may include `local_writes_only=true` to keep SQLite edits in
+    /// its local cache and prevent cloud mutations through this VFS. Missing
+    /// blocks are still fetched as they are read. The callback supplies a
+    /// token for the fixed storage identity selected by the URI; it cannot
+    /// change the bucket, prefix, or database behind this connection.
+    ///
+    /// The callback runs before cloud requests and after an authorization
+    /// failure. Return the current token for
+    /// [`crate::blockcachevfs::AuthRefreshReason::Request`] and a renewed token
+    /// for [`crate::blockcachevfs::AuthRefreshReason::Unauthorized`]. This
+    /// entry point is available with `blockcachevfs` and `remote` on native
+    /// targets and Emscripten.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `path` is not a GCS BlockCacheVFS URI, if the URI
+    /// is malformed, if the callback fails, or if the cloud database cannot
+    /// be opened.
+    #[cfg(all(
+        feature = "remote",
+        feature = "blockcachevfs",
+        not(all(target_family = "wasm", target_os = "unknown"))
+    ))]
+    pub fn open_with_flags_and_cloud_auth_refresh<P, F>(
+        path: P,
+        flags: OpenFlags,
+        callback: F,
+    ) -> Result<Self>
+    where
+        P: AsRef<Path>,
+        F: Fn(
+                &str,
+                &str,
+                &str,
+                crate::blockcachevfs::AuthRefreshReason,
+            ) -> std::result::Result<String, crate::blockcachevfs::AuthError>
+            + Send
+            + Sync
+            + 'static,
+    {
+        let Some(uri) = path
+            .as_ref()
+            .to_str()
+            .filter(|path| path.starts_with("gcs://"))
+        else {
+            return Err(Error::SqliteFailure(
+                ffi::Error::new(ffi::SQLITE_MISUSE),
+                Some("cloud credential refresh requires a gcs:// BlockCacheVFS URI".into()),
+            ));
+        };
+        crate::blockcachevfs::open_connection_uri_with_auth_refresh(uri, flags, callback)
+    }
+
+    /// Open an S3 URI while keeping rotating temporary credentials attached
+    /// to its owned VFS.
+    ///
+    /// The S3 URI fixes its bucket, object prefix, region, endpoint, and
+    /// database. The callback returns the complete current credential tuple
+    /// before cloud requests and after an authorization failure. This entry
+    /// point also works for read-only Emscripten anchors.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `path` is not an S3 BlockCacheVFS URI, if it is
+    /// malformed, if the callback fails, or if the cloud database cannot be
+    /// opened.
+    #[cfg(all(feature = "remote", feature = "blockcachevfs"))]
+    pub fn open_with_flags_and_s3_auth_refresh<P, F>(
+        path: P,
+        flags: OpenFlags,
+        callback: F,
+    ) -> Result<Self>
+    where
+        P: AsRef<Path>,
+        F: Fn(
+                &str,
+                &str,
+                &str,
+                crate::blockcachevfs::AuthRefreshReason,
+            ) -> std::result::Result<
+                crate::blockcachevfs::S3Credentials,
+                crate::blockcachevfs::AuthError,
+            > + Send
+            + Sync
+            + 'static,
+    {
+        let Some(uri) = path
+            .as_ref()
+            .to_str()
+            .filter(|path| path.starts_with("s3://"))
+        else {
+            return Err(Error::SqliteFailure(
+                ffi::Error::new(ffi::SQLITE_MISUSE),
+                Some("S3 credential refresh requires an s3:// BlockCacheVFS URI".into()),
+            ));
+        };
+        crate::blockcachevfs::open_connection_uri_with_s3_auth_refresh(uri, flags, callback)
     }
 
     /// Open a new connection to a SQLite database using the specific flags and

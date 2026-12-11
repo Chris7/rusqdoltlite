@@ -367,3 +367,11 @@ a reused handle. Each Windows readiness wait checks the server stop state while
 the worker retains final socket-close ownership. This keeps partial HTTP and
 TLS handshakes from delaying server shutdown without shortening the configured
 request-idle timeout.
+
+`0014-file-remote-vfs.patch` lets normal Dolt `file://` remotes select one
+registered SQLite VFS with a strict `?vfs=<name>` query. URLs without a query
+keep the process-default VFS behavior. Additional, duplicate, encoded, or
+malformed query parameters are rejected rather than treated as part of a path.
+CAB-backed cloud sessions use this to route native push and clone I/O through
+the session-owned VFS. This follows master's `0013` patch and remains separate
+from the CBS patch series.
