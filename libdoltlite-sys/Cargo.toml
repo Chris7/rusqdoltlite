@@ -1,6 +1,6 @@
 [package]
 name = "libdoltlite-sys"
-version = "0.38.26"
+version = "0.38.27"
 authors = ["Chris Mitchell"]
 edition = "2021"
 repository = "https://github.com/chris7/rusqdoltlite"
