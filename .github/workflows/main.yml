@@ -105,7 +105,12 @@ jobs:
         with: { shared-key: blockcachevfs }
       - name: Install TLS test helper
         run: |
-          sudo apt-get update
+          # This job only needs Ubuntu packages. Ignore unrelated third-party
+          # feeds preconfigured on hosted runners, which can fail independently.
+          sudo apt-get update \
+            -o Dir::Etc::sourcelist="sources.list.d/ubuntu.sources" \
+            -o Dir::Etc::sourceparts="-" \
+            -o APT::Get::List-Cleanup="0"
           sudo apt-get install --yes openssl
       - name: Verify bundled native dependencies without pkg-config
         env:
